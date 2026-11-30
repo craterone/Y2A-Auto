@@ -3,7 +3,10 @@ RESTful API 模块
 包含登录认证、任务管理等 RESTful API 端点
 """
 import logging
+import os
+import threading
 import time
+import uuid
 from functools import wraps
 from flask import Blueprint, request, jsonify, session
 
@@ -766,5 +769,461 @@ def api_get_bilibili_seasons():
             'success': False,
             'message': f"获取合集失败: {str(e)}"
         }), 500
+
+
+# ==========================================
+# Bilibili 分区列表 API
+# ==========================================
+
+@api_bp.route('/bilibili/partitions', methods=['GET'])
+@api_login_required
+def api_get_bilibili_partitions():
+    """
+    RESTful API: 获取 Bilibili 视频分区列表
+    返回所有可用的视频分区（含子分区），供 upload 接口的 partition_id 参数使用
+    """
+    try:
+        web_app = _get_app_module()
+        partitions = web_app._build_bilibili_partition_mapping()
+        return jsonify({
+            'success': True,
+            'partitions': partitions,
+        }), 200
+    except Exception as e:
+        logger.error(f"获取 Bilibili 分区列表失败: {e}", exc_info=True)
+        return jsonify({
+            'success': False,
+            'message': f'获取分区列表失败: {str(e)}'
+        }), 500
+
+
+# ==========================================
+# Bilibili 直传视频 API
+# ==========================================
+
+# 异步上传操作的内存状态存储
+_BILIBILI_UPLOAD_OPERATIONS = {}
+_BILIBILI_UPLOAD_OPERATIONS_LOCK = threading.Lock()
+_BILIBILI_UPLOAD_OPERATION_TTL_SECONDS = 1800  # 30分钟过期
+
+_BILIBILI_UPLOAD_ALLOWED_VIDEO_EXTENSIONS = {
+    '.mp4', '.flv', '.avi', '.wmv', '.mov', '.webm', '.mkv',
+}
+_BILIBILI_UPLOAD_ALLOWED_COVER_EXTENSIONS = {
+    '.jpg', '.jpeg', '.png', '.webp',
+}
+_BILIBILI_UPLOAD_MAX_TITLE_LENGTH = 80
+_BILIBILI_UPLOAD_MAX_DESC_LENGTH = 1000
+_BILIBILI_UPLOAD_MAX_TAGS = 12
+_BILIBILI_UPLOAD_MAX_TAG_LENGTH = 20
+
+
+def _cleanup_upload_operations():
+    """清理过期的上传操作状态"""
+    now_ts = time.time()
+    with _BILIBILI_UPLOAD_OPERATIONS_LOCK:
+        stale_ids = [
+            op_id for op_id, state in _BILIBILI_UPLOAD_OPERATIONS.items()
+            if state.get('expires_at') and now_ts >= float(state['expires_at'])
+        ]
+        for op_id in stale_ids:
+            # 清理临时文件
+            temp_dir = _BILIBILI_UPLOAD_OPERATIONS[op_id].get('temp_dir')
+            if temp_dir and os.path.isdir(temp_dir):
+                try:
+                    import shutil
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                except Exception:
+                    pass
+            _BILIBILI_UPLOAD_OPERATIONS.pop(op_id, None)
+
+
+def _update_upload_operation(operation_id, **fields):
+    """更新上传操作的状态"""
+    _cleanup_upload_operations()
+    with _BILIBILI_UPLOAD_OPERATIONS_LOCK:
+        state = _BILIBILI_UPLOAD_OPERATIONS.get(operation_id, {})
+        state.update(fields)
+        state['updated_at'] = time.time()
+        if state.get('done') and not state.get('expires_at'):
+            state['expires_at'] = state['updated_at'] + _BILIBILI_UPLOAD_OPERATION_TTL_SECONDS
+        _BILIBILI_UPLOAD_OPERATIONS[operation_id] = state
+        return dict(state)
+
+
+def _get_upload_operation(operation_id):
+    """获取上传操作的状态"""
+    _cleanup_upload_operations()
+    with _BILIBILI_UPLOAD_OPERATIONS_LOCK:
+        state = _BILIBILI_UPLOAD_OPERATIONS.get(operation_id)
+        return dict(state) if state else None
+
+
+def _validate_upload_params(form_data, files):
+    """校验直传 Bilibili 参数，返回 (errors_list, parsed_params_dict)"""
+    errors = []
+
+    # 标题（必填）
+    title = str(form_data.get('title') or '').strip()
+    if not title:
+        errors.append('title（视频标题）不能为空')
+    elif len(title) > _BILIBILI_UPLOAD_MAX_TITLE_LENGTH:
+        errors.append(f'title 超过最大长度 {_BILIBILI_UPLOAD_MAX_TITLE_LENGTH} 字符')
+
+    # 分区 ID（必填）
+    partition_id = str(form_data.get('partition_id') or '').strip()
+    if not partition_id:
+        errors.append('partition_id（分区ID）不能为空')
+    else:
+        try:
+            from modules.bilibili_zones import collect_valid_tids
+            valid_tids = collect_valid_tids()
+            if valid_tids and partition_id not in valid_tids:
+                errors.append(f'partition_id（{partition_id}）不是有效的 Bilibili 分区ID，请通过 GET /api/bilibili/partitions 查询可用分区')
+        except Exception:
+            pass  # 校验失败不阻断
+
+    # 视频文件（必填）
+    video_file = files.get('video')
+    if not video_file or not getattr(video_file, 'filename', ''):
+        errors.append('video（视频文件）不能为空')
+    else:
+        ext = os.path.splitext(video_file.filename)[1].lower()
+        if ext not in _BILIBILI_UPLOAD_ALLOWED_VIDEO_EXTENSIONS:
+            errors.append(
+                f'video 格式不受支持（{ext}），支持: {", ".join(sorted(_BILIBILI_UPLOAD_ALLOWED_VIDEO_EXTENSIONS))}'
+            )
+
+    # 封面图片（必填）
+    cover_file = files.get('cover')
+    if not cover_file or not getattr(cover_file, 'filename', ''):
+        errors.append('cover（封面图片）不能为空')
+    else:
+        ext = os.path.splitext(cover_file.filename)[1].lower()
+        if ext not in _BILIBILI_UPLOAD_ALLOWED_COVER_EXTENSIONS:
+            errors.append(
+                f'cover 格式不受支持（{ext}），支持: {", ".join(sorted(_BILIBILI_UPLOAD_ALLOWED_COVER_EXTENSIONS))}'
+            )
+
+    # 描述（可选）
+    description = str(form_data.get('description') or '').strip()
+    if len(description) > _BILIBILI_UPLOAD_MAX_DESC_LENGTH:
+        errors.append(f'description 超过最大长度 {_BILIBILI_UPLOAD_MAX_DESC_LENGTH} 字符')
+
+    # 标签（可选，逗号分隔或 JSON 数组）
+    tags_raw = form_data.get('tags', '')
+    tags = []
+    if tags_raw:
+        import json as json_mod
+        if isinstance(tags_raw, list):
+            tags = tags_raw
+        else:
+            try:
+                parsed = json_mod.loads(tags_raw)
+                if isinstance(parsed, list):
+                    tags = parsed
+                else:
+                    tags = [str(t).strip() for t in str(tags_raw).split(',') if str(t).strip()]
+            except (json_mod.JSONDecodeError, ValueError):
+                tags = [str(t).strip() for t in str(tags_raw).split(',') if str(t).strip()]
+
+    tags = [str(t).strip()[:_BILIBILI_UPLOAD_MAX_TAG_LENGTH] for t in tags if str(t).strip()]
+    tags = tags[:_BILIBILI_UPLOAD_MAX_TAGS]
+
+    # 来源 URL（可选，转载来源）
+    source = str(form_data.get('source') or '').strip()
+
+    parsed = {
+        'title': title,
+        'partition_id': partition_id,
+        'description': description,
+        'tags': tags,
+        'source': source,
+    }
+    return errors, parsed
+
+
+def _save_upload_files(video_file, cover_file):
+    """将上传文件保存到临时目录，返回 (temp_dir, video_path, cover_path)"""
+    from modules.utils import get_app_subdir
+    temp_base = get_app_subdir('temp')
+    temp_dir = os.path.join(temp_base, f'bilibili_upload_{uuid.uuid4().hex[:12]}')
+    os.makedirs(temp_dir, exist_ok=True)
+
+    video_ext = os.path.splitext(video_file.filename)[1].lower()
+    video_path = os.path.join(temp_dir, f'video{video_ext}')
+    video_file.save(video_path)
+
+    cover_ext = os.path.splitext(cover_file.filename)[1].lower()
+    cover_path = os.path.join(temp_dir, f'cover{cover_ext}')
+    cover_file.save(cover_path)
+
+    return temp_dir, video_path, cover_path
+
+
+def _cleanup_temp_dir(temp_dir):
+    """安全清理临时目录"""
+    if temp_dir and os.path.isdir(temp_dir):
+        try:
+            import shutil
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def _do_bilibili_upload(video_path, cover_path, params, cookie_file):
+    """执行 Bilibili 上传，返回 (success, result_or_error)"""
+    from modules.bilibili_uploader import BilibiliUploader
+
+    uploader = BilibiliUploader(cookie_file=cookie_file)
+    success, result = uploader.upload_video(
+        video_file_path=video_path,
+        cover_file_path=cover_path,
+        title=params['title'],
+        description=params['description'],
+        tags=params['tags'],
+        partition_id=params['partition_id'],
+        youtube_url=params['source'],
+        task_id=f'api_upload_{uuid.uuid4().hex[:8]}',
+    )
+    return success, result
+
+
+def _resolve_bilibili_cookie_file():
+    """解析并校验 Bilibili Cookie 文件路径"""
+    web_app = _get_app_module()
+    config = web_app.load_config()
+    cookie_file = web_app.resolve_cookie_file_path(
+        config.get('BILIBILI_COOKIES_PATH', 'cookies/bili_cookies.json'),
+        'bilibili',
+    )
+    if not cookie_file or not os.path.isfile(cookie_file):
+        return None, '未找到 Bilibili Cookie 文件，请先在设置页登录 Bilibili'
+    return cookie_file, None
+
+
+@api_bp.route('/bilibili/upload', methods=['POST'])
+@api_login_required
+def api_bilibili_upload():
+    """
+    RESTful API: 直传视频到 Bilibili（同步，等待上传完成后返回结果）
+
+    请求格式: multipart/form-data
+    参数:
+        video:        (file, 必填) 视频文件，支持 mp4/flv/avi/wmv/mov/webm/mkv
+        cover:        (file, 必填) 封面图片，支持 jpg/jpeg/png/webp
+        title:        (string, 必填) 视频标题，最长 80 字符
+        partition_id: (string, 必填) Bilibili 分区ID，可通过 GET /api/bilibili/partitions 获取
+        description:  (string, 可选) 视频描述，最长 1000 字符
+        tags:         (string, 可选) 标签，逗号分隔或 JSON 数组，最多 12 个，每个最长 20 字符
+        source:       (string, 可选) 转载来源 URL
+
+    成功返回:
+        {
+            "success": true,
+            "message": "视频上传成功",
+            "data": {
+                "bvid": "BV1xx...",
+                "aid": 123456,
+                "url": "https://www.bilibili.com/video/BV1xx..."
+            }
+        }
+    """
+    temp_dir = None
+    try:
+        # 校验参数
+        errors, params = _validate_upload_params(request.form, request.files)
+        if errors:
+            return jsonify({
+                'success': False,
+                'message': '参数校验失败',
+                'errors': errors,
+            }), 400
+
+        # 校验 Cookie
+        cookie_file, cookie_error = _resolve_bilibili_cookie_file()
+        if cookie_error:
+            return jsonify({'success': False, 'message': cookie_error}), 400
+
+        # 保存上传文件到临时目录
+        temp_dir, video_path, cover_path = _save_upload_files(
+            request.files['video'], request.files['cover']
+        )
+
+        # 执行上传
+        success, result = _do_bilibili_upload(video_path, cover_path, params, cookie_file)
+
+        if success:
+            return jsonify({
+                'success': True,
+                'message': '视频上传成功',
+                'data': result,
+            }), 200
+        else:
+            return jsonify({
+                'success': False,
+                'message': f'上传失败: {result}',
+            }), 500
+
+    except Exception as e:
+        logger.error(f"Bilibili 直传 API 异常: {e}", exc_info=True)
+        return jsonify({
+            'success': False,
+            'message': f'服务器内部错误: {str(e)}'
+        }), 500
+    finally:
+        _cleanup_temp_dir(temp_dir)
+
+
+@api_bp.route('/bilibili/upload/async', methods=['POST'])
+@api_login_required
+def api_bilibili_upload_async():
+    """
+    RESTful API: 异步直传视频到 Bilibili（立即返回 operation_id，后台上传）
+
+    请求格式: multipart/form-data（参数同 /api/bilibili/upload）
+
+    成功返回:
+        {
+            "success": true,
+            "message": "上传任务已提交",
+            "operation_id": "xxxxxxxx-xxxx-...",
+            "status_url": "/api/bilibili/upload/status/<operation_id>"
+        }
+
+    通过 GET /api/bilibili/upload/status/<operation_id> 轮询上传状态
+    """
+    try:
+        # 校验参数
+        errors, params = _validate_upload_params(request.form, request.files)
+        if errors:
+            return jsonify({
+                'success': False,
+                'message': '参数校验失败',
+                'errors': errors,
+            }), 400
+
+        # 校验 Cookie
+        cookie_file, cookie_error = _resolve_bilibili_cookie_file()
+        if cookie_error:
+            return jsonify({'success': False, 'message': cookie_error}), 400
+
+        # 保存上传文件到临时目录
+        temp_dir, video_path, cover_path = _save_upload_files(
+            request.files['video'], request.files['cover']
+        )
+
+        # 创建操作 ID 并初始化状态
+        operation_id = str(uuid.uuid4())
+        _update_upload_operation(
+            operation_id,
+            stage='uploading',
+            message='上传任务已提交，正在后台处理',
+            progress=None,
+            done=False,
+            success=None,
+            data=None,
+            error=None,
+            temp_dir=temp_dir,
+            created_at=time.time(),
+        )
+
+        # 后台线程执行上传
+        def _background_upload():
+            try:
+                _update_upload_operation(
+                    operation_id,
+                    stage='uploading',
+                    message='正在上传视频到 Bilibili',
+                )
+                success, result = _do_bilibili_upload(video_path, cover_path, params, cookie_file)
+                if success:
+                    _update_upload_operation(
+                        operation_id,
+                        stage='completed',
+                        message='视频上传成功',
+                        done=True,
+                        success=True,
+                        data=result,
+                    )
+                else:
+                    _update_upload_operation(
+                        operation_id,
+                        stage='failed',
+                        message=f'上传失败: {result}',
+                        done=True,
+                        success=False,
+                        error=str(result),
+                    )
+            except Exception as exc:
+                logger.error(f"Bilibili 异步上传失败 [{operation_id}]: {exc}", exc_info=True)
+                _update_upload_operation(
+                    operation_id,
+                    stage='failed',
+                    message=f'上传异常: {str(exc)}',
+                    done=True,
+                    success=False,
+                    error=str(exc),
+                )
+            finally:
+                _cleanup_temp_dir(temp_dir)
+
+        upload_thread = threading.Thread(
+            target=_background_upload,
+            daemon=True,
+            name=f'bilibili-api-upload-{operation_id[:8]}'
+        )
+        upload_thread.start()
+
+        return jsonify({
+            'success': True,
+            'message': '上传任务已提交',
+            'operation_id': operation_id,
+            'status_url': f'/api/bilibili/upload/status/{operation_id}',
+        }), 202
+
+    except Exception as e:
+        logger.error(f"Bilibili 异步上传 API 异常: {e}", exc_info=True)
+        return jsonify({
+            'success': False,
+            'message': f'服务器内部错误: {str(e)}'
+        }), 500
+
+
+@api_bp.route('/bilibili/upload/status/<operation_id>', methods=['GET'])
+@api_login_required
+def api_bilibili_upload_status(operation_id):
+    """
+    RESTful API: 查询异步上传操作的状态
+
+    返回:
+        {
+            "success": true,
+            "operation_id": "...",
+            "stage": "uploading" | "completed" | "failed",
+            "message": "...",
+            "done": false,
+            "upload_success": null | true | false,
+            "data": null | { "bvid": "...", "aid": ..., "url": "..." },
+            "error": null | "错误信息"
+        }
+    """
+    state = _get_upload_operation(operation_id)
+    if not state:
+        return jsonify({
+            'success': False,
+            'message': '上传操作不存在或已过期',
+        }), 404
+
+    return jsonify({
+        'success': True,
+        'operation_id': operation_id,
+        'stage': state.get('stage', 'unknown'),
+        'message': state.get('message', ''),
+        'done': bool(state.get('done')),
+        'upload_success': state.get('success'),
+        'data': state.get('data'),
+        'error': state.get('error'),
+    }), 200
 
 
