@@ -396,6 +396,26 @@ class PlaylistMonitorManager:
         finally:
             conn.close()
 
+    def get_task_creation_options(self, monitor_id: int) -> Optional[Dict[str, Any]]:
+        """提取指定 Playlist 监控用于创建任务的统一参数，供自动检测与手动 Pattern 模式复用。"""
+        monitor = self.get_monitor(monitor_id)
+        if not monitor:
+            return None
+
+        auto_upload = bool(monitor.get('auto_upload', 1) if monitor.get('auto_upload') is not None else 1)
+        return {
+            'upload_target': (monitor.get('upload_target') or 'bilibili').strip().lower(),
+            'playlist_id': monitor.get('playlist_id'),
+            'playlist_monitor_id': monitor['id'],
+            'custom_description': monitor.get('custom_description', ''),
+            'auto_upload': auto_upload,
+            'bilibili_season_id': monitor.get('bilibili_season_id'),
+            'bilibili_section_id': monitor.get('bilibili_section_id'),
+            'bilibili_season_title': monitor.get('bilibili_season_title'),
+            'translate_title': bool(monitor.get('translate_title', 0)),
+            'custom_tags': monitor.get('custom_tags'),
+        }
+
     def get_monitors(self) -> List[Dict[str, Any]]:
         """获取所有监控配置列表及实时统计"""
         conn = get_db_connection()
@@ -724,27 +744,26 @@ class PlaylistMonitorManager:
                 remaining_pending_import = len(new_videos) - max_import
                 logger.info(f"Playlist {playlist_id} 超过单次导入限制 {max_import}，本次截取前 {len(videos_to_import)} 个入库，剩余 {remaining_pending_import} 个待下次导入")
 
+            task_options = self.get_task_creation_options(monitor_id) or {}
             # 4. 入库新任务（注意：绝不持有未提交连接，各操作独立短事务完成）
             added_count = 0
             history_records = []
-            monitor_translate_title = bool(monitor.get('translate_title', 0))
-            monitor_custom_tags = monitor.get('custom_tags')
             if auto_add and videos_to_import:
                 for v in videos_to_import:
                     video_url = f"https://www.youtube.com/watch?v={v['video_id']}"
                     task_id = add_task(
                         video_url,
-                        upload_target='bilibili',
-                        playlist_id=playlist_id,
-                        playlist_monitor_id=monitor_id,
+                        upload_target=task_options.get('upload_target', 'bilibili'),
+                        playlist_id=task_options.get('playlist_id', playlist_id),
+                        playlist_monitor_id=task_options.get('playlist_monitor_id', monitor_id),
                         video_published_at=v['published_at'],
-                        custom_description=custom_description,
-                        auto_upload=auto_upload,
-                        bilibili_season_id=monitor.get('bilibili_season_id'),
-                        bilibili_section_id=monitor.get('bilibili_section_id'),
-                        bilibili_season_title=monitor.get('bilibili_season_title'),
-                        translate_title=monitor_translate_title,
-                        custom_tags=monitor_custom_tags,
+                        custom_description=task_options.get('custom_description', custom_description),
+                        auto_upload=task_options.get('auto_upload', auto_upload),
+                        bilibili_season_id=task_options.get('bilibili_season_id'),
+                        bilibili_section_id=task_options.get('bilibili_section_id'),
+                        bilibili_season_title=task_options.get('bilibili_season_title'),
+                        translate_title=task_options.get('translate_title', False),
+                        custom_tags=task_options.get('custom_tags'),
                     )
                     if task_id:
                         history_records.append((monitor_id, v['video_id'], v['title'], v['published_at'], task_id))

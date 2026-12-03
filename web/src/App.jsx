@@ -324,6 +324,9 @@ export function App() {
               onTaskCreated={handleTaskCreated}
               isSubmitting={isSubmitting}
               setIsSubmitting={setIsSubmitting}
+              monitors={monitors}
+              loadingMonitors={loadingMonitors}
+              onRefreshMonitors={() => fetchMonitors(false)}
             />
           </div>
         ) : (

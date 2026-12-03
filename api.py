@@ -221,6 +221,29 @@ def api_add_task():
         bilibili_season_id = data.get('bilibili_season_id')
         bilibili_section_id = data.get('bilibili_section_id')
         bilibili_season_title = data.get('bilibili_season_title')
+        raw_monitor_id = data.get('playlist_monitor_id')
+
+        task_extra_kwargs = {
+            'upload_target': upload_target,
+            'bilibili_season_id': bilibili_season_id,
+            'bilibili_section_id': bilibili_section_id,
+            'bilibili_season_title': bilibili_season_title,
+        }
+        applied_monitor_id = None
+
+        if raw_monitor_id not in (None, ''):
+            try:
+                applied_monitor_id = int(raw_monitor_id)
+            except (TypeError, ValueError):
+                return jsonify({'success': False, 'message': '无效的 playlist_monitor_id 参数'}), 400
+
+            from modules.playlist_monitor import playlist_monitor_manager
+            monitor_options = playlist_monitor_manager.get_task_creation_options(applied_monitor_id)
+            if not monitor_options:
+                return jsonify({'success': False, 'message': f'指定的 Playlist 监控不存在: {applied_monitor_id}'}), 404
+
+            task_extra_kwargs = monitor_options
+            upload_target = monitor_options['upload_target']
 
         # 判断是否为播放列表URL
         if 'youtube.com/playlist' in youtube_url or 'youtu.be/playlist' in youtube_url:
@@ -232,13 +255,7 @@ def api_add_task():
             added_count = 0
             task_ids = []
             for url in video_urls:
-                task_id = web_app.add_task(
-                    url,
-                    upload_target=upload_target,
-                    bilibili_season_id=bilibili_season_id,
-                    bilibili_section_id=bilibili_section_id,
-                    bilibili_season_title=bilibili_season_title,
-                )
+                task_id = web_app.add_task(url, **task_extra_kwargs)
                 if task_id:
                     added_count += 1
                     task_ids.append(task_id)
@@ -252,17 +269,12 @@ def api_add_task():
                 'count': added_count,
                 'task_ids': task_ids,
                 'started': should_start,
-                'upload_target': upload_target
+                'upload_target': upload_target,
+                'playlist_monitor_id': applied_monitor_id,
             }), 201
 
         # 单个视频
-        task_id = web_app.add_task(
-            youtube_url,
-            upload_target=upload_target,
-            bilibili_season_id=bilibili_season_id,
-            bilibili_section_id=bilibili_section_id,
-            bilibili_season_title=bilibili_season_title,
-        )
+        task_id = web_app.add_task(youtube_url, **task_extra_kwargs)
         if task_id:
             if should_start:
                 logger.info(f"API添加任务并立即启动处理: {task_id}")
@@ -273,7 +285,8 @@ def api_add_task():
                     'is_playlist': False,
                     'task_id': task_id,
                     'started': True,
-                    'upload_target': upload_target
+                    'upload_target': upload_target,
+                    'playlist_monitor_id': applied_monitor_id,
                 }), 201
             else:
                 return jsonify({
@@ -282,7 +295,8 @@ def api_add_task():
                     'is_playlist': False,
                     'task_id': task_id,
                     'started': False,
-                    'upload_target': upload_target
+                    'upload_target': upload_target,
+                    'playlist_monitor_id': applied_monitor_id,
                 }), 201
         else:
             return jsonify({'success': False, 'message': '添加任务失败'}), 500

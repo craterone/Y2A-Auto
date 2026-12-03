@@ -89,6 +89,7 @@ export const api = {
     bilibili_season_id,
     bilibili_section_id,
     bilibili_season_title,
+    playlist_monitor_id,
   }) {
     const payload = {
       youtube_url,
@@ -98,6 +99,7 @@ export const api = {
     if (bilibili_season_id) payload.bilibili_season_id = bilibili_season_id;
     if (bilibili_section_id) payload.bilibili_section_id = bilibili_section_id;
     if (bilibili_season_title) payload.bilibili_season_title = bilibili_season_title;
+    if (playlist_monitor_id) payload.playlist_monitor_id = playlist_monitor_id;
 
     return request('/tasks', {
       method: 'POST',
