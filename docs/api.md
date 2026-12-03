@@ -143,6 +143,8 @@
 | `description` | string | 否 | 视频描述，最长 1000 字符 |
 | `tags` | string | 否 | 标签，支持逗号分隔字符串（如 `科技,数码`）或 JSON 数组（如 `["科技","数码"]`）；最多 12 个，单个标签超出 20 字符将自动截断 |
 | `source` | string | 否 | 转载来源 URL |
+| `season_id` | integer | 否 | 目标 Bilibili 合集 ID，可通过 `GET /api/bilibili/seasons` 查询（亦兼容 `bilibili_season_id`） |
+| `section_id` | integer | 否 | 目标合集小节 ID，需与 `season_id` 配合使用；不传则默认加入该合集的第一个小节（亦兼容 `bilibili_section_id`） |
 
 - **成功响应（200 OK）**：
 
@@ -158,6 +160,8 @@
   }
 }
 ```
+
+> 若请求中指定了 `season_id`，视频上传成功后会自动调用合集接口将稿件加入对应合集，并在 `data` 中额外返回 `season_added`（boolean）、`season_id`（integer）、`section_id`（integer，仅在指定时返回）与 `season_message`（string）字段。若加入合集失败或异常，不会影响已上传成功的视频返回状态。
 
 - **参数校验失败（400 Bad Request）**：
 
@@ -252,7 +256,7 @@ curl -X POST http://127.0.0.1:5000/api/bilibili/upload/async \
 | `message` | string | 状态描述 |
 | `done` | boolean | 是否已结束 |
 | `upload_success` | boolean \| null | 上传结果；未完成时为 `null` |
-| `data` | object \| null | 上传成功时返回 `{ "bvid", "aid", "cid", "url" }` |
+| `data` | object \| null | 上传成功时返回 `{ "bvid", "aid", "cid", "url" }`；若指定了 `season_id`，还会包含 `season_added`、`season_id`、`section_id`（若指定）、`season_message` |
 | `error` | string \| null | 上传失败时的错误信息 |
 
 - **响应示例（进行中，200 OK）**：

@@ -363,5 +363,180 @@ class BilibiliUploadTagsParsingTest(unittest.TestCase):
         self.assertEqual(len(params['tags']), 12)
 
 
+class BilibiliUploadSeasonTest(unittest.TestCase):
+    """上传接口合集参数与加入合集逻辑测试"""
+
+    def setUp(self):
+        web_app.app.config['TESTING'] = True
+        web_app.app.config['SECRET_KEY'] = 'test-secret-key'
+        self.client = web_app.app.test_client()
+
+    def test_validate_season_params_invalid(self):
+        """非法的 season_id / section_id 应返回校验错误"""
+        fake_files = {
+            'video': MagicMock(filename='test.mp4'),
+            'cover': MagicMock(filename='cover.jpg'),
+        }
+        with patch('modules.bilibili_zones.collect_valid_tids', return_value={'17'}):
+            for bad_val in ('abc', '0', '-5'):
+                errors, _ = api_module._validate_upload_params(
+                    {'title': '测试', 'partition_id': '17', 'season_id': bad_val},
+                    fake_files,
+                )
+                self.assertTrue(any('season_id' in e for e in errors), f'期望 {bad_val} 报错')
+
+            errors, _ = api_module._validate_upload_params(
+                {'title': '测试', 'partition_id': '17', 'season_id': '100', 'section_id': 'bad'},
+                fake_files,
+            )
+            self.assertTrue(any('section_id' in e for e in errors))
+
+            errors, _ = api_module._validate_upload_params(
+                {'title': '测试', 'partition_id': '17', 'section_id': '200'},
+                fake_files,
+            )
+            self.assertTrue(any('同时提供 season_id' in e for e in errors))
+
+    def test_validate_season_params_valid_and_compat(self):
+        """正常解析 season_id / section_id 及兼容参数名"""
+        fake_files = {
+            'video': MagicMock(filename='test.mp4'),
+            'cover': MagicMock(filename='cover.jpg'),
+        }
+        with patch('modules.bilibili_zones.collect_valid_tids', return_value={'17'}):
+            errors, params = api_module._validate_upload_params(
+                {'title': '测试', 'partition_id': '17', 'season_id': '88888', 'section_id': '99999'},
+                fake_files,
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual(params['season_id'], 88888)
+            self.assertEqual(params['section_id'], 99999)
+
+            errors2, params2 = api_module._validate_upload_params(
+                {
+                    'title': '测试',
+                    'partition_id': '17',
+                    'bilibili_season_id': '12345',
+                    'bilibili_section_id': '67890',
+                },
+                fake_files,
+            )
+            self.assertEqual(errors2, [])
+            self.assertEqual(params2['season_id'], 12345)
+            self.assertEqual(params2['section_id'], 67890)
+
+    @patch('modules.bilibili_season.add_video_to_season')
+    @patch('modules.bilibili_uploader.BilibiliUploader')
+    def test_do_bilibili_upload_with_season_success(self, mock_uploader_cls, mock_add_season):
+        """上传成功后自动加入指定合集"""
+        mock_uploader = mock_uploader_cls.return_value
+        mock_uploader.upload_video.return_value = (True, {
+            'bvid': 'BV1season01',
+            'aid': 111222,
+            'cid': 333444,
+            'url': 'https://www.bilibili.com/video/BV1season01',
+        })
+        mock_add_season.return_value = (True, '成功加入合集')
+
+        params = {
+            'title': '合集视频',
+            'description': '简介',
+            'tags': ['测试'],
+            'partition_id': '17',
+            'source': '',
+            'season_id': 88888,
+            'section_id': 99999,
+        }
+        success, result = api_module._do_bilibili_upload('/tmp/v.mp4', '/tmp/c.jpg', params, '/fake/cookie.json')
+
+        self.assertTrue(success)
+        self.assertTrue(result['season_added'])
+        self.assertEqual(result['season_id'], 88888)
+        self.assertEqual(result['section_id'], 99999)
+        self.assertEqual(result['season_message'], '成功加入合集')
+        mock_add_season.assert_called_once_with(
+            season_id=88888,
+            aid=111222,
+            bvid='BV1season01',
+            cid=333444,
+            title='合集视频',
+            section_id=99999,
+            cookie_file='/fake/cookie.json',
+        )
+
+    @patch('modules.bilibili_season.add_video_to_season')
+    @patch('modules.bilibili_uploader.BilibiliUploader')
+    def test_do_bilibili_upload_season_failure_does_not_fail_upload(self, mock_uploader_cls, mock_add_season):
+        """加入合集失败时不影响视频上传成功状态"""
+        mock_uploader = mock_uploader_cls.return_value
+        mock_uploader.upload_video.return_value = (True, {
+            'bvid': 'BV1season02',
+            'aid': 555666,
+            'cid': 777888,
+            'url': 'https://www.bilibili.com/video/BV1season02',
+        })
+        mock_add_season.return_value = (False, '合集不存在')
+
+        params = {
+            'title': '合集视频2',
+            'description': '',
+            'tags': [],
+            'partition_id': '17',
+            'source': '',
+            'season_id': 12345,
+            'section_id': None,
+        }
+        success, result = api_module._do_bilibili_upload('/tmp/v.mp4', '/tmp/c.jpg', params, '/fake/cookie.json')
+
+        self.assertTrue(success)
+        self.assertFalse(result['season_added'])
+        self.assertEqual(result['season_id'], 12345)
+        self.assertNotIn('section_id', result)
+        self.assertEqual(result['season_message'], '合集不存在')
+
+    @patch('api._do_bilibili_upload')
+    @patch('api._resolve_bilibili_cookie_file')
+    @patch('api._save_upload_files')
+    @patch('api._cleanup_temp_dir')
+    def test_sync_upload_passes_season_params(self, mock_cleanup, mock_save, mock_cookie, mock_upload):
+        """同步上传接口正确解析并传递 season_id 和 section_id"""
+        mock_cookie.return_value = ('/fake/cookies.json', None)
+        mock_save.return_value = ('/tmp/test', '/tmp/test/video.mp4', '/tmp/test/cover.jpg')
+        mock_upload.return_value = (True, {
+            'bvid': 'BV1sync999',
+            'aid': 999,
+            'cid': 888,
+            'url': 'https://www.bilibili.com/video/BV1sync999',
+            'season_added': True,
+            'season_id': 77777,
+            'section_id': 66666,
+            'season_message': '成功加入合集',
+        })
+
+        _login_session(self.client)
+        with patch.object(web_app, 'load_config', return_value={'password_protection_enabled': False}), \
+             patch('modules.bilibili_zones.collect_valid_tids', return_value={'17'}):
+            resp = self.client.post(
+                '/api/bilibili/upload',
+                content_type='multipart/form-data',
+                data={
+                    'title': '同步合集测试',
+                    'partition_id': '17',
+                    'season_id': '77777',
+                    'section_id': '66666',
+                    'video': _make_fake_video(),
+                    'cover': _make_fake_cover(),
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            data = resp.get_json()
+            self.assertTrue(data['success'])
+            self.assertTrue(data['data']['season_added'])
+            self.assertEqual(data['data']['season_id'], 77777)
+            passed_params = mock_upload.call_args[0][2]
+            self.assertEqual(passed_params['season_id'], 77777)
+            self.assertEqual(passed_params['section_id'], 66666)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -947,14 +947,46 @@ def _validate_upload_params(form_data, files):
     # 来源 URL（可选，转载来源）
     source = str(form_data.get('source') or '').strip()
 
+    # 合集 ID 与小节 ID（可选）
+    season_id = _parse_optional_positive_int(
+        form_data.get('season_id') or form_data.get('bilibili_season_id'),
+        'season_id（合集ID）',
+        errors,
+    )
+    section_id = _parse_optional_positive_int(
+        form_data.get('section_id') or form_data.get('bilibili_section_id'),
+        'section_id（小节ID）',
+        errors,
+    )
+    if section_id is not None and season_id is None:
+        errors.append('指定 section_id 时必须同时提供 season_id')
+
     parsed = {
         'title': title,
         'partition_id': partition_id,
         'description': description,
         'tags': tags,
         'source': source,
+        'season_id': season_id,
+        'section_id': section_id,
     }
     return errors, parsed
+
+
+def _parse_optional_positive_int(raw_value, field_label, errors):
+    """解析可选的正整数表单参数，非法时向 errors 追加错误信息"""
+    text = str(raw_value or '').strip()
+    if not text:
+        return None
+    try:
+        val = int(text)
+    except (ValueError, TypeError):
+        errors.append(f'{field_label}必须为正整数')
+        return None
+    if val <= 0:
+        errors.append(f'{field_label}必须为正整数')
+        return None
+    return val
 
 
 def _save_upload_files(video_file, cover_file):
@@ -986,7 +1018,7 @@ def _cleanup_temp_dir(temp_dir):
 
 
 def _do_bilibili_upload(video_path, cover_path, params, cookie_file):
-    """执行 Bilibili 上传，返回 (success, result_or_error)"""
+    """执行 Bilibili 上传，并在指定合集时尝试加入合集，返回 (success, result_or_error)"""
     from modules.bilibili_uploader import BilibiliUploader
 
     uploader = BilibiliUploader(cookie_file=cookie_file)
@@ -1000,6 +1032,41 @@ def _do_bilibili_upload(video_path, cover_path, params, cookie_file):
         youtube_url=params['source'],
         task_id=f'api_upload_{uuid.uuid4().hex[:8]}',
     )
+
+    season_id = params.get('season_id')
+    section_id = params.get('section_id')
+    if success and isinstance(result, dict) and season_id:
+        try:
+            from modules.bilibili_season import add_video_to_season
+            add_ok, add_msg = add_video_to_season(
+                season_id=season_id,
+                aid=result.get('aid'),
+                bvid=result.get('bvid'),
+                cid=result.get('cid'),
+                title=params['title'],
+                section_id=section_id,
+                cookie_file=cookie_file,
+            )
+            result['season_added'] = bool(add_ok)
+            result['season_id'] = season_id
+            if section_id:
+                result['section_id'] = section_id
+            result['season_message'] = add_msg
+            if add_ok:
+                logger.info(
+                    f"直传视频 ({result.get('bvid') or result.get('aid')}) "
+                    f"已成功加入 Bilibili 合集 (ID: {season_id})"
+                )
+            else:
+                logger.warning(f"直传视频加入 Bilibili 合集失败 (ID: {season_id}): {add_msg}")
+        except Exception as s_exc:
+            logger.warning(f"直传视频加入 Bilibili 合集异常 (ID: {season_id}): {s_exc}", exc_info=True)
+            result['season_added'] = False
+            result['season_id'] = season_id
+            if section_id:
+                result['section_id'] = section_id
+            result['season_message'] = f'添加视频到合集异常: {str(s_exc)}'
+
     return success, result
 
 
@@ -1031,6 +1098,8 @@ def api_bilibili_upload():
         description:  (string, 可选) 视频描述，最长 1000 字符
         tags:         (string, 可选) 标签，逗号分隔或 JSON 数组，最多 12 个，每个最长 20 字符
         source:       (string, 可选) 转载来源 URL
+        season_id:    (int, 可选) 目标 Bilibili 合集 ID，可通过 GET /api/bilibili/seasons 获取
+        section_id:   (int, 可选) 目标合集小节 ID，需与 season_id 配合使用；不传则默认加入第一个小节
 
     成功返回:
         {
