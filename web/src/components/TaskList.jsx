@@ -222,19 +222,40 @@ export function TaskList({
       (typeof acRes === 'object' && acRes && (acRes.status === 'members-only' || acRes.message === 'members-only'));
 
     if (isMembersOnly) {
+      const isRestarting = restartingId === task.id;
+      const canRestart = Boolean(onRestart);
       return (
-        <span
+        <button
+          type="button"
           className="badge"
+          onClick={canRestart ? () => handleRestart(task) : undefined}
+          disabled={!canRestart || isRestarting}
+          title={canRestart ? '点击重启该任务（若会员专享视频已开放，将重新下载并上传）' : 'members-only'}
           style={{
             background: 'rgba(234, 179, 8, 0.15)',
             color: '#eab308',
-            border: '1px solid rgba(234, 179, 8, 0.3)',
+            border: '1px solid rgba(234, 179, 8, 0.35)',
             fontSize: '0.72rem',
             padding: '2px 8px',
+            cursor: canRestart && !isRestarting ? 'pointer' : 'default',
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '4px',
+            opacity: isRestarting ? 0.7 : 1,
           }}
         >
-          members-only
-        </span>
+          {isRestarting ? (
+            <>
+              <span className="spinner" style={{ width: '10px', height: '10px' }} />
+              重启中...
+            </>
+          ) : (
+            <>
+              <span>↻</span>
+              <span>members-only</span>
+            </>
+          )}
+        </button>
       );
     }
 

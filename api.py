@@ -434,11 +434,19 @@ def api_start_task(task_id):
         if not task:
             return jsonify({'success': False, 'message': '任务不存在'}), 404
 
+        is_members_only = (
+            web_app.is_members_only_task(task)
+            if hasattr(web_app, 'is_members_only_task')
+            else (
+                str(task.get('acfun_upload_response') or '').strip() == 'members-only'
+                or str(task.get('bilibili_upload_response') or '').strip() == 'members-only'
+            )
+        )
         allowed = ('pending', 'failed')
-        if task['status'] not in allowed:
+        if task['status'] not in allowed and not (is_members_only and task['status'] == 'completed'):
             return jsonify({
                 'success': False,
-                'message': f'当前任务状态为 {task["status"]}，只有排队中或失败的任务可以手动启动'
+                'message': f'当前任务状态为 {task["status"]}，只有排队中、失败或 members-only 的任务可以手动启动'
             }), 400
 
         from modules.config_manager import load_config
@@ -448,7 +456,7 @@ def api_start_task(task_id):
         if success:
             return jsonify({
                 'success': True,
-                'message': '任务已重新启动'
+                'message': '已重新启动 members-only 任务' if is_members_only else '任务已重新启动'
             }), 200
         else:
             return jsonify({

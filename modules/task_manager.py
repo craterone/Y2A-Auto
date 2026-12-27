@@ -587,6 +587,15 @@ def is_members_only_error(error_text: Any) -> bool:
         ))
 
 
+def is_members_only_task(task) -> bool:
+    """判断任务是否处于 members-only 跳过状态。"""
+    if not task or not isinstance(task, dict):
+        return False
+    ac_resp = str(task.get('acfun_upload_response') or '').strip()
+    bili_resp = str(task.get('bilibili_upload_response') or '').strip()
+    return ac_resp == 'members-only' or bili_resp == 'members-only'
+
+
 def _get_task_upload_target(task, fallback=UPLOAD_TARGET_ACFUN):
     if not task:
         return normalize_upload_target(fallback)
@@ -620,9 +629,7 @@ def _build_task_notification_payload(task, overrides=None) -> dict:
     merged_task = dict(task or {})
     if overrides:
         merged_task.update(overrides)
-    ac_resp = str(merged_task.get('acfun_upload_response') or '')
-    bili_resp = str(merged_task.get('bilibili_upload_response') or '')
-    is_members_only = ac_resp == 'members-only' or bili_resp == 'members-only'
+    is_members_only = is_members_only_task(merged_task)
     return {
         'task_id': str(merged_task.get('id') or '').strip(),
         'youtube_url': str(merged_task.get('youtube_url') or '').strip(),
@@ -1645,13 +1652,14 @@ def add_task(youtube_url, upload_target=None, playlist_id=None, playlist_monitor
 
     return task_id
 
-def update_task(task_id, silent=False, **kwargs):
+def update_task(task_id, silent=False, emit_notification=True, **kwargs):
     """
     更新任务信息
     
     Args:
         task_id: 任务ID
         silent: 是否静默更新（不记录到主日志）
+        emit_notification: 状态变更为完成或失败时是否触发通知与完成时间记录
         **kwargs: 要更新的字段及其值
     
     Returns:
@@ -1766,7 +1774,8 @@ def update_task(task_id, silent=False, **kwargs):
 
                 publish_task_event(event_type, event_payload)
                 if (
-                    status_changed
+                    emit_notification
+                    and status_changed
                     and previous_status != filtered_kwargs.get('status')
                     and filtered_kwargs.get('status') in (TASK_STATES['COMPLETED'], TASK_STATES['FAILED'])
                 ):
@@ -9193,14 +9202,49 @@ def start_task(task_id, config=None, ignore_interval=False):
         logger.error(f"任务 {task_id} 不存在")
         return False
     
-    # 任务已经在处理中或已完成
-    if task['status'] not in [TASK_STATES['PENDING'], TASK_STATES['AWAITING_REVIEW'], TASK_STATES['FAILED']]:
+    # 任务已经在处理中或已完成（允许手动重启被跳过标记为 members-only 的任务）
+    members_only_restart = is_members_only_task(task)
+    allowed_states = [TASK_STATES['PENDING'], TASK_STATES['AWAITING_REVIEW'], TASK_STATES['FAILED']]
+    if task['status'] not in allowed_states and not (members_only_restart and task['status'] == TASK_STATES['COMPLETED']):
         logger.warning(f"任务 {task_id} 状态为 {task['status']}，不能启动")
         return False
-    
-    # 失败任务手动重新开始时，自动忽略防风控间隔限制
-    if task['status'] == TASK_STATES['FAILED']:
+
+    if members_only_restart and _is_task_active(task_id):
+        logger.warning(f"任务 {task_id} 已有活动线程，跳过重复启动")
+        return True
+
+    # 失败任务或 members-only 任务手动重新开始时，自动忽略防风控间隔限制
+    if task['status'] == TASK_STATES['FAILED'] or members_only_restart:
         ignore_interval = True
+
+    # 重启 members-only 任务前，重置状态并清除 members-only 标记与上传完成断点
+    rollback_snapshot = None
+    if members_only_restart:
+        rollback_snapshot = {
+            'status': task.get('status'),
+            'error_message': task.get('error_message'),
+            'upload_progress': task.get('upload_progress'),
+            'acfun_upload_response': task.get('acfun_upload_response'),
+            'bilibili_upload_response': task.get('bilibili_upload_response'),
+            PIPELINE_CHECKPOINT_FIELD: task.get(PIPELINE_CHECKPOINT_FIELD),
+        }
+        reset_updates = {
+            'status': TASK_STATES['PENDING'],
+            'error_message': None,
+            'upload_progress': None,
+        }
+        if str(task.get('acfun_upload_response') or '').strip() == 'members-only':
+            reset_updates['acfun_upload_response'] = None
+        if str(task.get('bilibili_upload_response') or '').strip() == 'members-only':
+            reset_updates['bilibili_upload_response'] = None
+        cp = _parse_pipeline_checkpoint(task.get(PIPELINE_CHECKPOINT_FIELD))
+        cleaned_stages = [s for s in cp.get('completed', []) if s != PIPELINE_STAGE_UPLOAD_TO_ACFUN]
+        if cleaned_stages != cp.get('completed', []):
+            cp['completed'] = cleaned_stages
+            cp['updated_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            reset_updates[PIPELINE_CHECKPOINT_FIELD] = json.dumps(cp, ensure_ascii=False)
+        logger.info(f"手动重启 members-only 任务 {task_id}，已重置状态并清除 members-only 标记")
+        update_task(task_id, **reset_updates)
     
     # 如果没有提供配置，尝试从Flask app获取
     if not config:
@@ -9216,8 +9260,12 @@ def start_task(task_id, config=None, ignore_interval=False):
     # 使用全局任务处理器，确保并发控制生效
     processor = get_global_task_processor(config)
     
-    # 调度任务（失败任务重启忽略风控间隔）
+    # 调度任务（失败任务或 members-only 任务重启忽略风控间隔）
     job_id = processor.schedule_task(task_id, ignore_interval=ignore_interval)
+
+    if job_id is None and rollback_snapshot is not None:
+        logger.warning(f"重启 members-only 任务 {task_id} 调度失败，恢复原有状态")
+        update_task(task_id, silent=True, emit_notification=False, **rollback_snapshot)
     
     return job_id is not None
 

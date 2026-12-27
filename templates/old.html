@@ -151,7 +151,16 @@
                         <td class="text-center"><span class="badge bg-{{ task_status_color(t.status) }}">{{ task_status_display(t.status) }}</span></td>
                         <td class="text-center"><span class="task-datetime" data-datetime="{{ t.updated_at }}">{{ t.updated_at }}</span></td>
                         <td class="text-end">
-                            {% if t.upload_id %}
+                            {% if t.upload_id == 'members-only' %}
+                                <form method="post" action="{{ url_for('start_task_route', task_id=t.id) }}" class="m-0 p-0 d-inline">
+                                    <button type="submit"
+                                            class="badge bg-warning text-dark border-0"
+                                            title="点击重启该任务（若会员专享视频已开放，将重新下载并上传）"
+                                            style="cursor: pointer;">
+                                        <i class="bi bi-arrow-clockwise me-1"></i>members-only
+                                    </button>
+                                </form>
+                            {% elif t.upload_id %}
                                 {% if (t.upload_target or 'acfun') == 'both' %}
                                     <span class="badge bg-success text-decoration-none">{{ t.upload_id }}</span>
                                 {% elif (t.upload_target or 'acfun') == 'bilibili' %}

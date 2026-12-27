@@ -10,6 +10,31 @@ export function PlaylistTasksModal({ monitor, onClose, showToast }) {
   const [statusFilter, setStatusFilter] = useState('');
   const [stats, setStats] = useState({});
   const [isLoading, setIsLoading] = useState(false);
+  const [restartingId, setRestartingId] = useState(null);
+
+  const isMembersOnlyTask = (task) => {
+    if (!task) return false;
+    return (
+      String(task.bilibili_upload_response || '').trim() === 'members-only' ||
+      String(task.acfun_upload_response || '').trim() === 'members-only'
+    );
+  };
+
+  const handleRestartMembersOnly = async (task) => {
+    if (!task || restartingId === task.id) return;
+    setRestartingId(task.id);
+    try {
+      const res = await api.restartTask(task.id);
+      if (res && res.success) {
+        showToast(res.message || '已重新启动 members-only 任务', 'success');
+        await fetchTasks();
+      }
+    } catch (err) {
+      showToast(err.message || '重启任务失败', 'error');
+    } finally {
+      setRestartingId(null);
+    }
+  };
 
   // 拉取该 playlist 的任务
   const fetchTasks = useCallback(async () => {
@@ -311,8 +336,40 @@ export function PlaylistTasksModal({ monitor, onClose, showToast }) {
                     </div>
                   </div>
 
-                  {/* 原始外链 */}
-                  <div>
+                  {/* 原始外链与 members-only 重启 */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                    {isMembersOnlyTask(task) && (
+                      <button
+                        type="button"
+                        className="badge"
+                        onClick={() => handleRestartMembersOnly(task)}
+                        disabled={restartingId === task.id}
+                        title="点击重启该任务（若会员专享视频已开放，将重新下载并上传）"
+                        style={{
+                          background: 'rgba(234, 179, 8, 0.15)',
+                          color: '#eab308',
+                          border: '1px solid rgba(234, 179, 8, 0.35)',
+                          fontSize: '0.72rem',
+                          padding: '4px 8px',
+                          cursor: restartingId === task.id ? 'default' : 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px',
+                        }}
+                      >
+                        {restartingId === task.id ? (
+                          <>
+                            <span className="spinner" style={{ width: '10px', height: '10px' }} />
+                            重启中...
+                          </>
+                        ) : (
+                          <>
+                            <span>↻</span>
+                            <span>members-only</span>
+                          </>
+                        )}
+                      </button>
+                    )}
                     <a
                       href={task.youtube_url}
                       target="_blank"

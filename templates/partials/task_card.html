@@ -192,7 +192,14 @@
 
         <div class="mt-2">
             {% if task.bilibili_upload_response == 'members-only' or task.acfun_upload_response == 'members-only' %}
-                <span class="badge bg-warning text-dark">members-only</span>
+                <form method="post" action="{{ url_for('start_task_route', task_id=task.id) }}" class="m-0 p-0 d-inline">
+                    <button type="submit"
+                            class="badge bg-warning text-dark border-0 members-only-restart-btn"
+                            title="点击重启该任务（若会员专享视频已开放，将重新下载并上传）"
+                            style="cursor: pointer;">
+                        <i class="bi bi-arrow-clockwise me-1"></i>members-only
+                    </button>
+                </form>
             {% elif target == 'both' and (task.acfun_upload_response or task.bilibili_upload_response) %}
                 {% set ac_result = parse_json(task.acfun_upload_response) if task.acfun_upload_response else {} %}
                 {% set bili_result = parse_json(task.bilibili_upload_response) if task.bilibili_upload_response else {} %}
