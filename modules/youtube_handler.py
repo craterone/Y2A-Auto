@@ -273,6 +273,8 @@ def _append_yt_dlp_network_args(
         cmd.extend(['--proxy', proxy_url])
     if cookies_path and os.path.exists(cookies_path):
         cmd.extend(['--cookies', cookies_path])
+    elif '--cookies-from-browser' not in cmd:
+        cmd.extend(['--cookies-from-browser', 'chromium'])
     return cmd
 
 
@@ -1066,12 +1068,16 @@ def download_video_data(youtube_url, task_id=None, cookies_file_path=None, skip_
                                 if new_path and os.path.isfile(new_path):
                                     cookies_path = new_path
                                     logger.info("CookieCloud同步成功，使用刷新后的Cookie重试下载")
-                                    # 更新 cmd 中的 --cookies 参数
+                                    # 更新 cmd 中的 cookie 参数（改用刷新后的 --cookies 文件）
+                                    if '--cookies-from-browser' in cmd:
+                                        idx = cmd.index('--cookies-from-browser')
+                                        cmd.pop(idx + 1)
+                                        cmd.pop(idx)
                                     if '--cookies' in cmd:
                                         idx = cmd.index('--cookies')
                                         cmd[idx + 1] = new_path
                                     else:
-                                        _append_yt_dlp_network_args(cmd, cookies_path=cookies_path)
+                                        cmd.extend(['--cookies', new_path])
                                     time.sleep(2)
                                     continue
                                 else:
@@ -1082,12 +1088,18 @@ def download_video_data(youtube_url, task_id=None, cookies_file_path=None, skip_
                             logger.warning("CookieCloud刷新Cookie时发生未预期错误: %s", type(cc_exc).__name__)
 
                 if "The page needs to be reloaded." in combined_error:
-                    if attempt < max_retries - 1 and '--cookies' in cmd:
+                    if attempt < max_retries - 1 and ('--cookies' in cmd or '--cookies-from-browser' in cmd):
                         logger.warning("YouTube session 不匹配（page needs to be reloaded），移除 cookies 后重试公开视频")
                         # 移除 --cookies <path>
-                        idx = cmd.index('--cookies')
-                        cmd.pop(idx + 1)
-                        cmd.pop(idx)
+                        if '--cookies' in cmd:
+                            idx = cmd.index('--cookies')
+                            cmd.pop(idx + 1)
+                            cmd.pop(idx)
+                        # 移除 --cookies-from-browser <browser>
+                        if '--cookies-from-browser' in cmd:
+                            idx = cmd.index('--cookies-from-browser')
+                            cmd.pop(idx + 1)
+                            cmd.pop(idx)
                         # 兼容旧命令模板：若存在残留 extractor-args，一并移除后重试
                         if '--extractor-args' in cmd:
                             idx = cmd.index('--extractor-args')
@@ -1363,6 +1375,8 @@ def extract_video_urls_from_playlist(playlist_url, cookies_file_path=None):
         }
         if cookies_path:
             ydl_opts['cookiefile'] = cookies_path
+        else:
+            ydl_opts['cookiesfrombrowser'] = ('chromium',)
 
         with yt_dlp.YoutubeDL(cast(Any, ydl_opts)) as ydl:
             data = ydl.extract_info(normalized_url, download=False)
