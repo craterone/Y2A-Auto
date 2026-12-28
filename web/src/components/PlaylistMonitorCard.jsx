@@ -14,6 +14,8 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
   const [customDescription, setCustomDescription] = useState('');
   const [customTags, setCustomTags] = useState([]);
   const [customTitle, setCustomTitle] = useState('');
+  const [nameFilterPattern, setNameFilterPattern] = useState('');
+  const [nameFilterCaseSensitive, setNameFilterCaseSensitive] = useState(false);
   const [titlePattern, setTitlePattern] = useState('');
   const [titleTemplate, setTitleTemplate] = useState('');
   
@@ -56,10 +58,10 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
     setPreviewData(null);
   };
 
-  // 预览播放列表信息
+  // 预览 YouTube 监控目标信息（播放列表或频道）
   const handlePreview = async () => {
     if (!playlistId.trim()) {
-      showToast('请输入 YouTube Playlist ID 或链接', 'warning');
+      showToast('请输入 YouTube 播放列表或频道链接 / ID', 'warning');
       return;
     }
     setIsPreviewing(true);
@@ -70,10 +72,11 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
         if (!customTitle && res.preview.title) {
           setCustomTitle(res.preview.title);
         }
-        showToast(`已成功获取播放列表信息: ${res.preview.title}`, 'success');
+        const typeLabel = res.preview.source_type === 'channel' ? '频道' : '播放列表';
+        showToast(`已成功获取${typeLabel}信息: ${res.preview.title}`, 'success');
       }
     } catch (err) {
-      showToast(err.message || '预览获取失败，请确认 API Key 或播放列表 ID 是否正确', 'error');
+      showToast(err.message || '预览获取失败，请确认 API Key 及链接/ID 是否正确', 'error');
     } finally {
       setIsPreviewing(false);
     }
@@ -83,7 +86,7 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!playlistId.trim()) {
-      showToast('请输入播放列表 ID 或完整链接', 'warning');
+      showToast('请输入 YouTube 播放列表或频道链接 / ID', 'warning');
       return;
     }
 
@@ -108,6 +111,7 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
       const firstSection = matchedSeason?.sections?.[0];
 
       const res = await api.createPlaylistMonitor({
+        source_input: playlistId.trim(),
         playlist_id: playlistId.trim(),
         check_interval_minutes: interval,
         max_concurrency: concurrency,
@@ -123,17 +127,21 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
         task_interval_minutes: isNaN(taskInterval) ? 15 : Math.max(0, taskInterval),
         max_import_per_check: isNaN(maxImport) ? 10 : Math.max(0, maxImport),
         import_order: importOrder === 'desc' ? 'desc' : 'asc',
+        name_filter_pattern: nameFilterPattern.trim() || undefined,
+        name_filter_case_sensitive: nameFilterCaseSensitive,
         title_pattern: titlePattern.trim() || undefined,
         title_template: titleTemplate.trim() || undefined,
         custom_tags: customTags,
       });
 
       if (res.success) {
-        showToast(res.message || 'Playlist 监控添加成功，系统将自动检测拉取！', 'success');
+        showToast(res.message || 'YouTube 监控添加成功，系统将自动检测拉取！', 'success');
         setPlaylistId('');
         setCustomTitle('');
         setCustomDescription('');
         setCustomTags([]);
+        setNameFilterPattern('');
+        setNameFilterCaseSensitive(false);
         setTitlePattern('');
         setTitleTemplate('');
         setAutoUpload(true);
@@ -160,11 +168,11 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
     <div className="card playlist-monitor-card" style={{ marginBottom: '24px' }}>
       <div className="card-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-          <span style={{ fontSize: '1.4rem' }}>📑</span>
+          <span style={{ fontSize: '1.4rem' }}>📡</span>
           <div>
-            <h2 style={{ fontSize: '1.15rem', fontWeight: 600, margin: 0 }}>添加 YouTube Playlist 监控</h2>
+            <h2 style={{ fontSize: '1.15rem', fontWeight: 600, margin: 0 }}>添加 YouTube 监控</h2>
             <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-dim)' }}>
-              自动定时轮询播放列表新视频，按设定并发数调度并发布投稿
+              自动定时轮询 YouTube 播放列表或频道新视频，支持名称正则过滤、并发限流并自动发布投稿
             </p>
           </div>
         </div>
@@ -174,16 +182,16 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
       </div>
 
       <form onSubmit={handleSubmit} style={{ marginTop: '16px' }}>
-        {/* Playlist ID 输入行 */}
+        {/* 监控目标输入行 */}
         <div className="form-group" style={{ marginBottom: '16px' }}>
           <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 500, marginBottom: '6px' }}>
-            YouTube Playlist ID 或 播放列表链接 <span style={{ color: '#ef4444' }}>*</span>
+            YouTube 播放列表 / 频道链接或 ID <span style={{ color: '#ef4444' }}>*</span>
           </label>
           <div style={{ display: 'flex', gap: '8px' }}>
             <input
               type="text"
               className="input-field"
-              placeholder="例如: PLbpi6ZahtOH6Blw3RGY3973uEI836_QvB 或 https://www.youtube.com/playlist?list=..."
+              placeholder="支持播放列表链接/PL... 或 频道链接/@handle/UC...（同一源可建多条不同正则监控）"
               value={playlistId}
               onChange={handleInputChange}
               disabled={isSubmitting}
@@ -196,7 +204,7 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
               disabled={isPreviewing || !playlistId.trim()}
               style={{ whiteSpace: 'nowrap', padding: '0 16px' }}
             >
-              {isPreviewing ? '解析中...' : '🔍 解析列表'}
+              {isPreviewing ? '解析中...' : '🔍 解析目标'}
             </button>
           </div>
         </div>
@@ -225,11 +233,13 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
                 {previewData.title}
               </div>
               <div style={{ fontSize: '0.75rem', color: 'var(--text-dim)', marginTop: '2px' }}>
-                频道: {previewData.channel_title || '未知'} · 共计 {previewData.item_count || 0} 个视频
+                {previewData.source_type === 'channel'
+                  ? `频道标识: ${previewData.source_input || previewData.channel_id || '未知'} · 约 ${previewData.item_count || 0} 个视频`
+                  : `频道: ${previewData.channel_title || '未知'} · 共计 ${previewData.item_count || 0} 个视频`}
               </div>
             </div>
             <span style={{ fontSize: '0.75rem', padding: '3px 8px', borderRadius: '4px', background: 'rgba(34, 197, 94, 0.15)', color: '#4ade80' }}>
-              有效播放列表
+              {previewData.source_type === 'channel' ? '有效频道' : '有效播放列表'}
             </span>
           </div>
         )}
@@ -242,11 +252,49 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
           <input
             type="text"
             className="input-field"
-            placeholder="留空则自动使用播放列表原标题"
+            placeholder="留空则自动使用播放列表或频道原名称"
             value={customTitle}
             onChange={(e) => setCustomTitle(e.target.value)}
             disabled={isSubmitting}
           />
+        </div>
+
+        {/* 视频“名称”正则匹配过滤 */}
+        <div className="form-group" style={{
+          marginBottom: '16px',
+          background: 'rgba(14, 165, 233, 0.05)',
+          border: '1px solid rgba(14, 165, 233, 0.25)',
+          padding: '14px 16px',
+          borderRadius: '8px',
+        }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '8px' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.85rem', fontWeight: 500, margin: 0 }}>
+              <span>🎯</span> 视频“名称”正则匹配（可选）
+              <span className="badge" style={{ background: 'rgba(14, 165, 233, 0.2)', color: '#38bdf8', fontSize: '0.65rem', padding: '1px 6px' }}>仅处理匹配视频</span>
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '0.8rem', color: '#e2e8f0' }}>
+              <input
+                type="checkbox"
+                checked={nameFilterCaseSensitive}
+                onChange={(e) => setNameFilterCaseSensitive(e.target.checked)}
+                disabled={isSubmitting}
+                style={{ width: '15px', height: '15px', cursor: 'pointer' }}
+              />
+              <span>区分大小写（默认忽略大小写）</span>
+            </label>
+          </div>
+          <input
+            type="text"
+            className="input-field"
+            placeholder={'留空则处理全部视频，例如: Animal Farm|Episode\\s*\\d+'}
+            value={nameFilterPattern}
+            onChange={(e) => setNameFilterPattern(e.target.value)}
+            disabled={isSubmitting}
+            style={{ width: '100%', fontFamily: 'monospace', fontSize: '0.85rem' }}
+          />
+          <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: '6px', display: 'block' }}>
+            配置后，仅处理 YouTube 原视频名称匹配该正则表达式的视频；不匹配的视频会直接跳过且不写入历史，后续修改正则后可自动补抓。
+          </span>
         </div>
 
         {/* 参数设置栅格：检测时间、最大并发、投稿目标 */}
@@ -294,7 +342,7 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
               style={{ width: '100%' }}
             />
             <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: '4px', display: 'block' }}>
-              该 Playlist 下同时处于运行中(Task)的上限
+              该监控下同时处于运行中(Task)的上限
             </span>
           </div>
 
@@ -321,7 +369,7 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
               </span>
             </div>
             <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: '4px', display: 'block' }}>
-              播放列表新视频将默认发布投稿至 B站
+              监控检测到的新视频将默认发布投稿至 B站
             </span>
           </div>
         </div>
@@ -485,7 +533,7 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
           </select>
           <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: '6px', display: 'block' }}>
             {selectedSeasonId
-              ? '✨ 绑定后，该播放列表监控自动拉取并发布的所有视频，都将归入此合集中！'
+              ? '✨ 绑定后，该监控自动拉取并发布的所有视频，都将归入此合集中！'
               : '选择合集后，监控自动发布的视频将自动收录入该合集；未配置则作为独立视频发布。'}
           </span>
         </div>
@@ -550,7 +598,7 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
             disabled={isSubmitting}
           />
           <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: '6px', display: 'block' }}>
-            配置后，该播放列表下检测到的新视频在发布到 B 站时将统一使用上述标签，并自动跳过 AI 标签生成；若留空则由系统自动推荐生成标签。
+            配置后，该监控下检测到的新视频在发布到 B 站时将统一使用上述标签，并自动跳过 AI 标签生成；若留空则由系统自动推荐生成标签。
           </span>
         </div>
 
@@ -562,7 +610,7 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
           <textarea
             className="input-field"
             rows={3}
-            placeholder="可选。配置后，该播放列表下的所有视频在投稿时都将统一使用此简介，并自动跳过大模型简介翻译"
+            placeholder="可选。配置后，该监控下的所有视频在投稿时都将统一使用此简介，并自动跳过大模型简介翻译"
             value={customDescription}
             onChange={(e) => setCustomDescription(e.target.value)}
             disabled={isSubmitting}

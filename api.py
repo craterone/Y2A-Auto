@@ -503,23 +503,25 @@ def api_clear_all_tasks():
 
 
 # ==========================================
-# YouTube Playlist 监控 RESTful API
+# YouTube 监控 RESTful API
 # ==========================================
 
 @api_bp.route('/playlist-monitors', methods=['POST'])
 @api_login_required
 def api_create_playlist_monitor():
     """
-    RESTful API: 创建新的 YouTube Playlist 监控
+    RESTful API: 创建新的 YouTube 监控（支持播放列表与频道）
     Body (JSON):
     {
-        "playlist_id": "PL...",                # 必填，播放列表ID或包含list=的URL
-        "check_interval_minutes": 30,         # 可选，检测时间间隔（分钟），默认30
-        "max_concurrency": 1,                 # 可选，最大并发运行任务数，默认1
-        "auto_upload": true,                  # 可选，是否自动投稿，默认true
-        "custom_description": "统一简介",      # 可选，所有视频投稿时统一使用的简介
-        "enabled": true,                      # 可选，是否启用监控，默认true
-        "custom_title": "我的播放列表"         # 可选，自定义名称
+        "playlist_id": "PL... / @handle / UC... / URL", # 必填（也支持 source_input / url），播放列表或频道链接/ID
+        "check_interval_minutes": 30,                   # 可选，检测时间间隔（分钟），默认30
+        "max_concurrency": 1,                           # 可选，最大并发运行任务数，默认1
+        "auto_upload": true,                            # 可选，是否自动投稿，默认true
+        "custom_description": "统一简介",                # 可选，所有视频投稿时统一使用的简介
+        "name_filter_pattern": "Part\\s+\\d+",          # 可选，视频名称正则匹配（仅处理匹配到的视频）
+        "name_filter_case_sensitive": false,            # 可选，名称正则是否区分大小写，默认false（忽略大小写）
+        "enabled": true,                                # 可选，是否启用监控，默认true
+        "custom_title": "我的监控"                       # 可选，自定义名称
     }
     """
     try:
@@ -528,9 +530,9 @@ def api_create_playlist_monitor():
         if not data and request.form:
             data = request.form.to_dict()
 
-        playlist_id_input = data.get('playlist_id') or data.get('url') or ''
+        playlist_id_input = data.get('source_input') or data.get('playlist_id') or data.get('url') or ''
         if not playlist_id_input:
-            return jsonify({'success': False, 'message': '播放列表ID或URL不能为空'}), 400
+            return jsonify({'success': False, 'message': 'YouTube 播放列表或频道链接 / ID 不能为空'}), 400
 
         check_interval = data.get('check_interval_minutes', 30)
         max_concurrency = data.get('max_concurrency', 1)
@@ -547,6 +549,12 @@ def api_create_playlist_monitor():
         import_order = data.get('import_order', 'asc')
         title_pattern = data.get('title_pattern', '')
         title_template = data.get('title_template', '')
+        name_filter_pattern = data.get('name_filter_pattern', '')
+        raw_name_filter_cs = data.get('name_filter_case_sensitive', False)
+        if isinstance(raw_name_filter_cs, str):
+            name_filter_case_sensitive = raw_name_filter_cs.lower() in ('1', 'true', 'yes')
+        else:
+            name_filter_case_sensitive = bool(raw_name_filter_cs) if raw_name_filter_cs is not None else False
         custom_tags = data.get('custom_tags') if 'custom_tags' in data else data.get('tags')
         raw_translate_title = data.get('translate_title', False)
         if isinstance(raw_translate_title, str):
@@ -573,18 +581,20 @@ def api_create_playlist_monitor():
             title_template=str(title_template or '').strip(),
             translate_title=translate_title,
             custom_tags=custom_tags,
+            name_filter_pattern=str(name_filter_pattern or '').strip(),
+            name_filter_case_sensitive=name_filter_case_sensitive,
         )
 
         return jsonify({
             'success': True,
-            'message': f"成功添加播放列表监控：{monitor.get('title', '')}",
+            'message': f"成功添加 YouTube 监控：{monitor.get('title', '')}",
             'monitor': monitor
         }), 201
 
     except ValueError as ve:
         return jsonify({'success': False, 'message': str(ve)}), 400
     except Exception as e:
-        logger.error(f"创建 Playlist 监控失败: {str(e)}", exc_info=True)
+        logger.error(f"创建 YouTube 监控失败: {str(e)}", exc_info=True)
         return jsonify({'success': False, 'message': f'创建监控失败: {str(e)}'}), 500
 
 
@@ -731,17 +741,16 @@ def api_get_playlist_monitor_tasks(monitor_id):
 @api_login_required
 def api_preview_playlist():
     """
-    RESTful API: 预览 YouTube Playlist 信息（校验 ID 并获取标题和封面）
+    RESTful API: 预览 YouTube 监控目标信息（同时支持播放列表和频道，校验链接/ID 并获取标题和封面）
     """
     try:
-        from modules.playlist_monitor import playlist_monitor_manager, extract_playlist_id
+        from modules.playlist_monitor import playlist_monitor_manager
         data = request.get_json(silent=True) or {}
-        raw_input = data.get('playlist_id') or data.get('url') or ''
-        clean_id = extract_playlist_id(raw_input)
-        if not clean_id:
-            return jsonify({'success': False, 'message': '无法解析出有效的 Playlist ID'}), 400
+        raw_input = data.get('source_input') or data.get('playlist_id') or data.get('url') or ''
+        if not str(raw_input).strip():
+            return jsonify({'success': False, 'message': '请输入 YouTube 播放列表或频道链接 / ID'}), 400
 
-        details = playlist_monitor_manager.fetch_playlist_details(clean_id)
+        details = playlist_monitor_manager.resolve_source_details(raw_input)
         return jsonify({
             'success': True,
             'preview': details

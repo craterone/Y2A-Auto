@@ -1947,10 +1947,13 @@ def get_tasks_by_status(status):
         conn.close()
 
 def has_failed_tasks_in_playlist(monitor_id=None, playlist_id=None, exclude_task_id=None):
-    """检查指定 Playlist 是否存在失败任务，用于阻塞后续任务防止连续失败。
+    """检查指定 YouTube 监控是否存在失败任务，用于阻塞后续任务防止连续失败。
+
+    当提供 monitor_id 时，按 playlist_monitor_id 严格隔离（仅对无 monitor_id 的历史任务按 playlist_id 兜底），
+    避免同一源配置多条不同正则监控规则时互相阻塞。
 
     Args:
-        monitor_id: 播放列表监控 ID
+        monitor_id: 监控 ID
         playlist_id: 播放列表 ID
         exclude_task_id: 排除的任务 ID（通常为当前正要调度的任务自身）
 
@@ -1961,15 +1964,16 @@ def has_failed_tasks_in_playlist(monitor_id=None, playlist_id=None, exclude_task
         return False, 0
     conn = get_db_connection()
     try:
-        conditions = []
         params = []
-        if monitor_id:
-            conditions.append('playlist_monitor_id = ?')
+        if monitor_id and playlist_id:
+            where_playlist = '(playlist_monitor_id = ? OR (playlist_monitor_id IS NULL AND playlist_id = ?))'
+            params.extend([monitor_id, playlist_id])
+        elif monitor_id:
+            where_playlist = 'playlist_monitor_id = ?'
             params.append(monitor_id)
-        if playlist_id:
-            conditions.append('playlist_id = ?')
+        else:
+            where_playlist = 'playlist_id = ?'
             params.append(playlist_id)
-        where_playlist = '(' + ' OR '.join(conditions) + ')'
         sql = f"SELECT COUNT(*) FROM tasks WHERE status = 'failed' AND {where_playlist}"
         if exclude_task_id:
             sql += ' AND id != ?'
@@ -1978,7 +1982,7 @@ def has_failed_tasks_in_playlist(monitor_id=None, playlist_id=None, exclude_task
         count = cur.fetchone()[0]
         return count > 0, count
     except Exception as e:
-        logger.debug(f"检查 Playlist 失败任务时出错: {e}")
+        logger.debug(f"检查 YouTube 监控失败任务时出错: {e}")
         return False, 0
     finally:
         conn.close()
@@ -2643,7 +2647,8 @@ class TaskProcessor:
                     except Exception:
                         p_max = 1
 
-                    # 统计该 playlist 当前运行中与活动线程中的任务数（排除当前 task_id 本身）
+                    # 统计该监控当前运行中与活动线程中的任务数（排除当前 task_id 本身）
+                    # 若有 p_mon_id 则严格按 monitor_id 隔离，仅对历史无 monitor_id 任务按 playlist_id 兜底
                     cur_p_running = 0
                     current_active_ids = set(_get_active_task_ids())
                     for act_id in current_active_ids:
@@ -2651,9 +2656,12 @@ class TaskProcessor:
                             continue
                         act_task = get_task(act_id)
                         if act_task:
-                            if p_mon_id and act_task.get('playlist_monitor_id') == p_mon_id:
-                                cur_p_running += 1
-                            elif p_id and act_task.get('playlist_id') == p_id:
+                            act_mon_id = act_task.get('playlist_monitor_id')
+                            act_pid = act_task.get('playlist_id')
+                            if p_mon_id:
+                                if act_mon_id == p_mon_id or (act_mon_id is None and p_id and act_pid == p_id):
+                                    cur_p_running += 1
+                            elif p_id and act_pid == p_id:
                                 cur_p_running += 1
 
                     # 检查数据库中状态非 pending/非 failed/非 completed/非 cancelled 的任务
@@ -2669,8 +2677,9 @@ class TaskProcessor:
                             r_id, r_mon_id, r_pid = row[0], row[1], row[2]
                             if r_id in current_active_ids:
                                 continue
-                            if p_mon_id and r_mon_id == p_mon_id:
-                                cur_p_running += 1
+                            if p_mon_id:
+                                if r_mon_id == p_mon_id or (r_mon_id is None and p_id and r_pid == p_id):
+                                    cur_p_running += 1
                             elif p_id and r_pid == p_id:
                                 cur_p_running += 1
                     finally:
@@ -3164,6 +3173,8 @@ class TaskProcessor:
                 p_id = r_task.get('playlist_id')
                 if p_mon_id:
                     playlist_running_counts[f"mon_{p_mon_id}"] = playlist_running_counts.get(f"mon_{p_mon_id}", 0) + 1
+                elif p_id:
+                    playlist_running_counts[f"legacy_pid_{p_id}"] = playlist_running_counts.get(f"legacy_pid_{p_id}", 0) + 1
                 if p_id:
                     playlist_running_counts[f"pid_{p_id}"] = playlist_running_counts.get(f"pid_{p_id}", 0) + 1
 
@@ -3172,7 +3183,7 @@ class TaskProcessor:
                 cand_mon_id = cand_task.get('playlist_monitor_id')
                 cand_pid = cand_task.get('playlist_id')
                 
-                # 检查该任务所属的 Playlist 是否达到最大并发限制
+                # 检查该任务所属的监控是否达到最大并发限制
                 if cand_mon_id or cand_pid:
                     try:
                         from modules.playlist_monitor import get_playlist_max_concurrency
@@ -3180,11 +3191,12 @@ class TaskProcessor:
                     except Exception:
                         p_max_concurrency = 1
 
-                    cur_running = 0
                     if cand_mon_id:
-                        cur_running = max(cur_running, playlist_running_counts.get(f"mon_{cand_mon_id}", 0))
-                    if cand_pid:
-                        cur_running = max(cur_running, playlist_running_counts.get(f"pid_{cand_pid}", 0))
+                        cur_running = playlist_running_counts.get(f"mon_{cand_mon_id}", 0)
+                        if cand_pid:
+                            cur_running += playlist_running_counts.get(f"legacy_pid_{cand_pid}", 0)
+                    else:
+                        cur_running = playlist_running_counts.get(f"pid_{cand_pid}", 0)
                     
                     if cur_running >= p_max_concurrency:
                         logger.info(

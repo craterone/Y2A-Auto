@@ -39,6 +39,8 @@ export function PlaylistMonitorList({
       auto_upload: monitor.auto_upload !== false && monitor.auto_upload !== 0,
       translate_title: Boolean(monitor.translate_title),
       custom_description: monitor.custom_description || '',
+      name_filter_pattern: monitor.name_filter_pattern || '',
+      name_filter_case_sensitive: Boolean(monitor.name_filter_case_sensitive),
       title_pattern: monitor.title_pattern || '',
       title_template: monitor.title_template || '',
       custom_tags: currentTags,
@@ -59,12 +61,14 @@ export function PlaylistMonitorList({
         auto_upload: editingMonitor.auto_upload,
         translate_title: editingMonitor.translate_title,
         custom_description: editingMonitor.custom_description,
+        name_filter_pattern: editingMonitor.name_filter_pattern,
+        name_filter_case_sensitive: editingMonitor.name_filter_case_sensitive,
         title_pattern: editingMonitor.title_pattern,
         title_template: editingMonitor.title_template,
         custom_tags: editingMonitor.custom_tags,
       });
       if (res.success) {
-        showToast('播放列表监控配置已更新', 'success');
+        showToast('YouTube 监控配置已更新', 'success');
         setEditingMonitor(null);
         onRefresh();
       }
@@ -81,7 +85,7 @@ export function PlaylistMonitorList({
     try {
       const res = await api.checkPlaylistMonitorNow(monitor.id);
       if (res.success) {
-        showToast(res.message || '检测成功，已扫描播放列表！', 'success');
+        showToast(res.message || '检测成功，已扫描监控目标！', 'success');
         onRefresh();
       } else {
         showToast(res.message || '检测完成，但未发现新增视频', 'info');
@@ -103,7 +107,7 @@ export function PlaylistMonitorList({
     try {
       const newEnabled = !monitor.enabled;
       await api.updatePlaylistMonitor(monitor.id, { enabled: newEnabled });
-      showToast(newEnabled ? '已启用该播放列表监控' : '已暂停该播放列表监控', 'info');
+      showToast(newEnabled ? '已启用该 YouTube 监控' : '已暂停该 YouTube 监控', 'info');
       onRefresh();
     } catch (err) {
       showToast(err.message || '切换状态失败', 'error');
@@ -118,14 +122,14 @@ export function PlaylistMonitorList({
 
   // 删除监控
   const handleDelete = async (monitor) => {
-    if (!window.confirm(`确定要删除播放列表监控【${monitor.title || monitor.playlist_id}】吗？\n（已创建的视频任务将被保留）`)) {
+    if (!window.confirm(`确定要删除 YouTube 监控【${monitor.title || monitor.source_input || monitor.playlist_id}】吗？\n（已创建的视频任务将被保留）`)) {
       return;
     }
     setDeletingIds((prev) => new Set(prev).add(monitor.id));
     try {
       const res = await api.deletePlaylistMonitor(monitor.id, false);
       if (res.success) {
-        showToast('播放列表监控已成功删除', 'success');
+        showToast('YouTube 监控已成功删除', 'success');
         onRefresh();
       }
     } catch (err) {
@@ -156,7 +160,7 @@ export function PlaylistMonitorList({
     return (
       <div className="card" style={{ textAlign: 'center', padding: '40px 0', color: 'var(--text-dim)' }}>
         <div className="spinner" style={{ width: '28px', height: '28px', margin: '0 auto 12px' }} />
-        <span>正在载入 Playlist 监控列表...</span>
+        <span>正在载入 YouTube 监控列表...</span>
       </div>
     );
   }
@@ -164,12 +168,12 @@ export function PlaylistMonitorList({
   if (monitors.length === 0) {
     return (
       <div className="card" style={{ textAlign: 'center', padding: '48px 0', color: 'var(--text-dim)' }}>
-        <div style={{ fontSize: '2.5rem', marginBottom: '8px' }}>📑</div>
+        <div style={{ fontSize: '2.5rem', marginBottom: '8px' }}>📡</div>
         <p style={{ margin: 0, fontSize: '1rem', fontWeight: 500, color: '#f1f5f9' }}>
-          暂无任何 Playlist 监控配置
+          暂无任何 YouTube 监控配置
         </p>
         <span style={{ fontSize: '0.825rem', opacity: 0.7, marginTop: '4px', display: 'block' }}>
-          在上方输入 YouTube 播放列表 ID 或链接，即可开启全自动监控拉取与限流发布！
+          在上方输入 YouTube 播放列表或频道链接 / ID，即可开启全自动监控、名称正则过滤与限流发布！
         </span>
       </div>
     );
@@ -179,7 +183,7 @@ export function PlaylistMonitorList({
     <div className="playlist-monitor-list" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 600 }}>
-          正在监控的播放列表 ({monitors.length})
+          正在监控的 YouTube 目标 ({monitors.length})
         </h3>
         <button
           type="button"
@@ -243,12 +247,23 @@ export function PlaylistMonitorList({
                       justifyContent: 'center',
                       fontSize: '1.5rem',
                     }}>
-                      📑
+                      {m.source_type === 'channel' ? '📺' : '📑'}
                     </div>
                   )}
 
                   <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <span
+                        className="badge"
+                        style={{
+                          fontSize: '0.68rem',
+                          background: m.source_type === 'channel' ? 'rgba(236, 72, 153, 0.16)' : 'rgba(56, 189, 248, 0.16)',
+                          color: m.source_type === 'channel' ? '#f472b6' : '#38bdf8',
+                          border: m.source_type === 'channel' ? '1px solid rgba(236, 72, 153, 0.35)' : '1px solid rgba(56, 189, 248, 0.35)',
+                        }}
+                      >
+                        {m.source_type === 'channel' ? '📺 频道' : '📑 播放列表'}
+                      </span>
                       <span style={{
                         fontSize: '1.02rem',
                         fontWeight: 600,
@@ -257,7 +272,7 @@ export function PlaylistMonitorList({
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
                       }}>
-                        {m.title || `Playlist ${m.playlist_id}`}
+                        {m.title || m.source_input || m.playlist_id}
                       </span>
                       <span className={`badge ${m.enabled ? 'badge-success' : 'badge-warning'}`} style={{ fontSize: '0.7rem' }}>
                         {m.enabled ? '监控中' : '已暂停'}
@@ -273,8 +288,11 @@ export function PlaylistMonitorList({
                       flexWrap: 'wrap',
                       alignItems: 'center',
                     }}>
-                      <span>ID: <code style={{ color: '#38bdf8' }}>{m.playlist_id}</code></span>
-                      {m.channel_title && <span>频道: {m.channel_title}</span>}
+                      <span>
+                        {m.source_type === 'channel' ? '频道标识: ' : 'ID: '}
+                        <code style={{ color: '#38bdf8' }}>{m.source_input || m.playlist_id}</code>
+                      </span>
+                      {m.channel_title && m.source_type !== 'channel' && <span>频道: {m.channel_title}</span>}
                       <span>投稿目标: <strong style={{ color: '#38bdf8' }}>BILIBILI</strong></span>
                       <span className={`badge ${m.auto_upload !== false && m.auto_upload !== 0 ? 'badge-success' : 'badge-neutral'}`} style={{ fontSize: '0.68rem', padding: '2px 6px' }}>
                         {m.auto_upload !== false && m.auto_upload !== 0 ? '🚀 自动投稿' : '⏸ 手动发布'}
@@ -289,6 +307,26 @@ export function PlaylistMonitorList({
                         </span>
                       )}
                     </div>
+
+                    {Boolean(m.name_filter_pattern) && (
+                      <div style={{
+                        marginTop: '6px',
+                        fontSize: '0.75rem',
+                        color: '#38bdf8',
+                        background: 'rgba(14, 165, 233, 0.08)',
+                        border: '1px dashed rgba(14, 165, 233, 0.3)',
+                        borderRadius: '4px',
+                        padding: '4px 8px',
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        maxWidth: '650px',
+                      }} title={`仅处理名称匹配 /${m.name_filter_pattern}/${m.name_filter_case_sensitive ? '' : 'i'} 的视频（${m.name_filter_case_sensitive ? '区分大小写' : '忽略大小写'}）`}>
+                        🎯 名称正则过滤: <code>/{m.name_filter_pattern}/{m.name_filter_case_sensitive ? '' : 'i'}</code>
+                        {' · '}
+                        <span>{m.name_filter_case_sensitive ? '区分大小写' : '忽略大小写'}</span>
+                      </div>
+                    )}
 
                     {Boolean(m.custom_description) && (
                       <div style={{
@@ -515,7 +553,7 @@ export function PlaylistMonitorList({
                       background: 'linear-gradient(135deg, #0284c7 0%, #0369a1 100%)',
                     }}
                   >
-                    <span>📋 查看该 Playlist 所有 Task</span>
+                    <span>📋 查看该监控所有 Task</span>
                   </button>
                 </div>
               </div>
@@ -551,7 +589,7 @@ export function PlaylistMonitorList({
           }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
               <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 600 }}>
-                ⚙️ 修改 Playlist 监控与防风控配置
+                ⚙️ 修改 YouTube 监控与防风控配置
               </h3>
               <button
                 type="button"
@@ -727,6 +765,44 @@ export function PlaylistMonitorList({
                   style={{ width: '100%', resize: 'vertical' }}
                   placeholder="留空则使用视频原生简介或AI翻译简介"
                 />
+              </div>
+
+              {/* 视频“名称”正则匹配过滤 */}
+              <div style={{
+                background: 'rgba(14, 165, 233, 0.05)',
+                border: '1px solid rgba(14, 165, 233, 0.25)',
+                borderRadius: '8px',
+                padding: '12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+              }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.825rem', fontWeight: 500, color: '#38bdf8', marginBottom: 0 }}>
+                    <span>🎯 视频“名称”正则匹配（可选）</span>
+                    <span className="badge" style={{ background: 'rgba(14, 165, 233, 0.2)', color: '#38bdf8', fontSize: '0.6rem', padding: '1px 4px' }}>仅处理匹配</span>
+                  </label>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '0.78rem', color: '#e2e8f0' }}>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(editingMonitor.name_filter_case_sensitive)}
+                      onChange={(e) => setEditingMonitor({ ...editingMonitor, name_filter_case_sensitive: e.target.checked })}
+                      style={{ width: '14px', height: '14px' }}
+                    />
+                    <span>区分大小写</span>
+                  </label>
+                </div>
+                <input
+                  type="text"
+                  className="input-field"
+                  placeholder={'留空则处理全部视频，例如: Animal Farm|Episode\\s*\\d+'}
+                  value={editingMonitor.name_filter_pattern}
+                  onChange={(e) => setEditingMonitor({ ...editingMonitor, name_filter_pattern: e.target.value })}
+                  style={{ width: '100%', fontFamily: 'monospace', fontSize: '0.82rem' }}
+                />
+                <span style={{ fontSize: '0.7rem', color: 'var(--text-dim)' }}>
+                  仅处理 YouTube 原视频名称匹配该正则的视频；默认忽略大小写，未匹配视频不记入历史。
+                </span>
               </div>
 
               {/* 标题替换规则 */}

@@ -236,12 +236,12 @@ export const api = {
   },
 
   /**
-   * 预览 YouTube Playlist 信息
+   * 预览 YouTube 监控目标信息（支持播放列表与频道）
    */
-  async previewPlaylist(playlist_id) {
+  async previewPlaylist(source_input) {
     return request('/playlist-monitors/preview', {
       method: 'POST',
-      body: JSON.stringify({ playlist_id }),
+      body: JSON.stringify({ source_input, playlist_id: source_input }),
     });
   },
 

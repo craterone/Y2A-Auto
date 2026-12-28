@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 
 """
-YouTube Playlist 监控模块
-支持配置检测周期（默认30分钟）、最大并发任务数控制，
-利用 YouTube Data API v3 轮询播放列表并自动创建投稿任务。
+YouTube 监控模块
+支持监控 YouTube 播放列表与频道，支持视频名称正则过滤、检测周期（默认30分钟）、
+最大并发任务数控制，利用 YouTube Data API v3 轮询并自动创建投稿任务。
 """
 
 import os
@@ -15,6 +15,7 @@ import logging
 import threading
 from datetime import datetime
 from typing import Optional, Dict, List, Any, Tuple
+from urllib.parse import urlsplit, parse_qs, unquote
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
@@ -26,7 +27,7 @@ logger = logging.getLogger('Y2A-Auto.PlaylistMonitor')
 logger.setLevel(logging.INFO)
 if not logger.handlers:
     console_handler = logging.StreamHandler()
-    console_handler.setFormatter(logging.Formatter('%(asctime)s - Playlist监控 - %(levelname)s - %(message)s'))
+    console_handler.setFormatter(logging.Formatter('%(asctime)s - YouTube监控 - %(levelname)s - %(message)s'))
     logger.addHandler(console_handler)
 
 
@@ -90,11 +91,139 @@ def extract_playlist_id(url_or_id: str) -> Optional[str]:
     match = re.search(r'[?&]list=([a-zA-Z0-9_-]+)', val)
     if match:
         return match.group(1)
-    
+
     # 匹配纯 ID (通常为 PL/UU/LL/FL 开头或包含英文字母数字下划线)
     if re.match(r'^[a-zA-Z0-9_-]{8,64}$', val):
         return val
     return None
+
+
+def parse_youtube_source(url_or_id: str) -> Optional[Dict[str, str]]:
+    """
+    解析用户输入的 YouTube 监控目标，同时支持播放列表与频道：
+    - 播放列表链接 / 含 list= 参数链接 / 纯 Playlist ID（PL... / UU... 等）
+    - 频道链接（/channel/UC...、/@handle、/user/xxx、/c/xxx，支持附带 /videos、/shorts 等子路径）
+    - 纯 @handle（如 @MrBeast）或纯 UC 频道 ID（UC 开头 24 位）
+    """
+    if not url_or_id:
+        return None
+    val = str(url_or_id).strip()
+    if not val:
+        return None
+
+    # 1. 优先识别显式 list= 参数（播放列表链接或带 list 参数的视频链接）
+    list_match = re.search(r'[?&]list=([a-zA-Z0-9_-]+)', val)
+    if list_match:
+        pid = list_match.group(1)
+        return {
+            'source_type': 'playlist',
+            'playlist_id': pid,
+            'source_input': pid,
+        }
+
+    # 2. 解析 URL 形式（支持省略协议的 youtube.com/... 链接）
+    url_candidate = val
+    if not re.match(r'^https?://', url_candidate, re.IGNORECASE) and (
+        'youtube.com/' in url_candidate.lower() or 'youtu.be/' in url_candidate.lower()
+    ):
+        url_candidate = 'https://' + url_candidate.lstrip('/')
+
+    if re.match(r'^https?://', url_candidate, re.IGNORECASE):
+        try:
+            parsed = urlsplit(url_candidate)
+            host = (parsed.netloc or '').lower()
+            if host.startswith('www.'):
+                host = host[4:]
+            if host in ('youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'):
+                qs = parse_qs(parsed.query)
+                if qs.get('list') and qs['list'][0]:
+                    pid = qs['list'][0].strip()
+                    if re.match(r'^[a-zA-Z0-9_-]+$', pid):
+                        return {
+                            'source_type': 'playlist',
+                            'playlist_id': pid,
+                            'source_input': pid,
+                        }
+
+                path = unquote(parsed.path or '').strip('/')
+                if path:
+                    parts = [p for p in path.split('/') if p]
+                    if parts:
+                        first = parts[0]
+                        if first.startswith('@') and len(first) >= 2:
+                            return {
+                                'source_type': 'channel',
+                                'handle': first,
+                                'source_input': first,
+                            }
+                        if first.lower() == 'channel' and len(parts) >= 2:
+                            ch_id = parts[1]
+                            if re.match(r'^UC[a-zA-Z0-9_-]{20,30}$', ch_id):
+                                return {
+                                    'source_type': 'channel',
+                                    'channel_id': ch_id,
+                                    'source_input': ch_id,
+                                }
+                        if first.lower() == 'user' and len(parts) >= 2:
+                            username = parts[1]
+                            return {
+                                'source_type': 'channel',
+                                'username': username,
+                                'source_input': f'user/{username}',
+                            }
+                        if first.lower() == 'c' and len(parts) >= 2:
+                            custom_name = parts[1]
+                            return {
+                                'source_type': 'channel',
+                                'custom_name': custom_name,
+                                'source_input': f'c/{custom_name}',
+                            }
+        except Exception:
+            return None
+        return None
+
+    # 3. 纯 @handle 输入
+    if re.match(r'^@[^\s/?#]{2,100}$', val):
+        return {
+            'source_type': 'channel',
+            'handle': val,
+            'source_input': val,
+        }
+
+    # 4. 纯 YouTube 频道 ID（标准格式为 UC 开头共 24 位）
+    if re.match(r'^UC[a-zA-Z0-9_-]{22}$', val):
+        return {
+            'source_type': 'channel',
+            'channel_id': val,
+            'source_input': val,
+        }
+
+    # 5. 纯 Playlist ID
+    if re.match(r'^[a-zA-Z0-9_-]{8,64}$', val):
+        return {
+            'source_type': 'playlist',
+            'playlist_id': val,
+            'source_input': val,
+        }
+
+    return None
+
+
+def match_video_name_filter(
+    video_title: str,
+    name_filter_pattern: Optional[str],
+    case_sensitive: bool = False,
+) -> bool:
+    """
+    判断视频名称（标题）是否匹配配置的正则表达式过滤条件。
+    - 若未配置正则（空字符串或 None），返回 True（不过滤，全部匹配）。
+    - 默认忽略大小写（re.IGNORECASE），当 case_sensitive=True 时区分大小写。
+    """
+    clean_pattern = str(name_filter_pattern or '').strip()
+    if not clean_pattern:
+        return True
+    flags = 0 if case_sensitive else re.IGNORECASE
+    return bool(re.search(clean_pattern, video_title or '', flags))
 
 
 class PlaylistMonitorManager:
@@ -112,11 +241,14 @@ class PlaylistMonitorManager:
         conn = get_db_connection()
         try:
             cursor = conn.cursor()
-            # 监控配置表
+            # 监控配置表（不再对 playlist_id 加 UNIQUE，允许同一播放列表/频道配置多条不同正则过滤规则）
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS playlist_monitors (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    playlist_id TEXT NOT NULL UNIQUE,
+                    playlist_id TEXT NOT NULL,
+                    source_type TEXT DEFAULT 'playlist',
+                    source_input TEXT,
+                    channel_id TEXT,
                     title TEXT,
                     description TEXT,
                     channel_title TEXT,
@@ -133,6 +265,10 @@ class PlaylistMonitorManager:
                     max_import_per_check INTEGER DEFAULT 10,
                     import_order TEXT DEFAULT 'asc',
                     last_task_completed_at TIMESTAMP,
+                    title_pattern TEXT,
+                    title_template TEXT,
+                    name_filter_pattern TEXT,
+                    name_filter_case_sensitive BOOLEAN DEFAULT 0,
                     translate_title BOOLEAN DEFAULT 0,
                     custom_tags TEXT,
                     enabled BOOLEAN DEFAULT 1,
@@ -203,14 +339,127 @@ class PlaylistMonitorManager:
             if 'translate_title' not in existing_columns:
                 cursor.execute("ALTER TABLE playlist_monitors ADD COLUMN translate_title BOOLEAN DEFAULT 0")
                 logger.info("数据库升级：playlist_monitors 添加 translate_title 字段")
+            if 'source_type' not in existing_columns:
+                cursor.execute("ALTER TABLE playlist_monitors ADD COLUMN source_type TEXT DEFAULT 'playlist'")
+                logger.info("数据库升级：playlist_monitors 添加 source_type 字段")
+            if 'source_input' not in existing_columns:
+                cursor.execute("ALTER TABLE playlist_monitors ADD COLUMN source_input TEXT")
+                logger.info("数据库升级：playlist_monitors 添加 source_input 字段")
+            if 'channel_id' not in existing_columns:
+                cursor.execute("ALTER TABLE playlist_monitors ADD COLUMN channel_id TEXT")
+                logger.info("数据库升级：playlist_monitors 添加 channel_id 字段")
+            if 'name_filter_pattern' not in existing_columns:
+                cursor.execute("ALTER TABLE playlist_monitors ADD COLUMN name_filter_pattern TEXT")
+                logger.info("数据库升级：playlist_monitors 添加 name_filter_pattern 字段")
+            if 'name_filter_case_sensitive' not in existing_columns:
+                cursor.execute("ALTER TABLE playlist_monitors ADD COLUMN name_filter_case_sensitive BOOLEAN DEFAULT 0")
+                logger.info("数据库升级：playlist_monitors 添加 name_filter_case_sensitive 字段")
+
+            cursor.execute("UPDATE playlist_monitors SET source_type = 'playlist' WHERE source_type IS NULL OR source_type = ''")
+            cursor.execute("UPDATE playlist_monitors SET source_input = playlist_id WHERE source_input IS NULL OR source_input = ''")
+            cursor.execute("UPDATE playlist_monitors SET name_filter_case_sensitive = 0 WHERE name_filter_case_sensitive IS NULL")
             cursor.execute("UPDATE playlist_monitors SET upload_target = 'bilibili' WHERE upload_target = 'acfun' OR upload_target IS NULL")
 
+            # 检测并迁移历史表中 playlist_id 的 UNIQUE 约束，以允许同一源配置多条不同正则过滤的监控
+            self._migrate_remove_playlist_id_unique_constraint(conn)
+
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_pm_playlist_id ON playlist_monitors(playlist_id)')
+
             conn.commit()
-            logger.info("Playlist 监控表结构初始化完成")
+            logger.info("YouTube 监控表结构初始化完成")
         except Exception as e:
-            logger.error(f"初始化 Playlist 监控数据表失败: {str(e)}")
+            logger.error(f"初始化 YouTube 监控数据表失败: {str(e)}")
         finally:
             conn.close()
+
+    def _migrate_remove_playlist_id_unique_constraint(self, conn):
+        """若旧版 playlist_monitors 表仍对 playlist_id 存在 UNIQUE 约束，则平滑重建表以解除唯一约束"""
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA index_list(playlist_monitors)")
+        indexes = cursor.fetchall()
+        has_unique_playlist_id = False
+        for idx in indexes:
+            idx_name = idx[1]
+            is_unique = idx[2]
+            if not is_unique:
+                continue
+            cursor.execute(f"PRAGMA index_info('{idx_name}')")
+            cols = [row[2] for row in cursor.fetchall()]
+            if cols == ['playlist_id']:
+                has_unique_playlist_id = True
+                break
+
+        if not has_unique_playlist_id:
+            return
+
+        logger.info("数据库升级：正在解除 playlist_monitors.playlist_id 的 UNIQUE 约束以支持同一源配置多条监控规则...")
+        cursor.execute("PRAGMA foreign_keys")
+        fk_row = cursor.fetchone()
+        prev_fk = int(fk_row[0]) if fk_row else 0
+
+        cursor.execute("PRAGMA table_info(playlist_monitors)")
+        current_cols = [row[1] for row in cursor.fetchall()]
+
+        # 先提交前面的 DDL，避免在事务内切换 foreign_keys 失效
+        conn.commit()
+        cursor.execute("PRAGMA foreign_keys = OFF")
+        try:
+            cursor.execute("DROP TABLE IF EXISTS playlist_monitors_migrated")
+            cursor.execute('''
+                CREATE TABLE playlist_monitors_migrated (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    playlist_id TEXT NOT NULL,
+                    source_type TEXT DEFAULT 'playlist',
+                    source_input TEXT,
+                    channel_id TEXT,
+                    title TEXT,
+                    description TEXT,
+                    channel_title TEXT,
+                    thumbnail_url TEXT,
+                    check_interval_minutes INTEGER DEFAULT 30,
+                    max_concurrency INTEGER DEFAULT 1,
+                    upload_target TEXT DEFAULT 'bilibili',
+                    auto_upload BOOLEAN DEFAULT 1,
+                    custom_description TEXT,
+                    bilibili_season_id INTEGER,
+                    bilibili_section_id INTEGER,
+                    bilibili_season_title TEXT,
+                    task_interval_minutes INTEGER DEFAULT 15,
+                    max_import_per_check INTEGER DEFAULT 10,
+                    import_order TEXT DEFAULT 'asc',
+                    last_task_completed_at TIMESTAMP,
+                    title_pattern TEXT,
+                    title_template TEXT,
+                    name_filter_pattern TEXT,
+                    name_filter_case_sensitive BOOLEAN DEFAULT 0,
+                    translate_title BOOLEAN DEFAULT 0,
+                    custom_tags TEXT,
+                    enabled BOOLEAN DEFAULT 1,
+                    last_checked_at TIMESTAMP,
+                    last_check_status TEXT,
+                    last_check_message TEXT,
+                    total_videos_found INTEGER DEFAULT 0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+
+            cursor.execute("PRAGMA table_info(playlist_monitors_migrated)")
+            target_cols = {row[1] for row in cursor.fetchall()}
+            common_cols = [c for c in current_cols if c in target_cols]
+            col_list = ', '.join(common_cols)
+            cursor.execute(
+                f"INSERT INTO playlist_monitors_migrated ({col_list}) SELECT {col_list} FROM playlist_monitors"
+            )
+            cursor.execute("DROP TABLE playlist_monitors")
+            cursor.execute("ALTER TABLE playlist_monitors_migrated RENAME TO playlist_monitors")
+            conn.commit()
+            logger.info("数据库升级完成：已解除 playlist_monitors.playlist_id 唯一约束")
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cursor.execute(f"PRAGMA foreign_keys = {'ON' if prev_fk else 'OFF'}")
 
     def _get_youtube_client(self):
         """获取已初始化的 YouTube API Client（优先获取当前线程专属客户端，避免并发竞争）"""
@@ -261,13 +510,155 @@ class PlaylistMonitorManager:
         )
 
         return {
+            'source_type': 'playlist',
             'playlist_id': playlist_id,
+            'source_input': playlist_id,
+            'channel_id': snippet.get('channelId', ''),
             'title': snippet.get('title', '未知播放列表'),
             'description': snippet.get('description', ''),
             'channel_title': snippet.get('channelTitle', ''),
             'thumbnail_url': thumb_url,
             'item_count': content_details.get('itemCount', 0),
         }
+
+    def fetch_channel_details(
+        self,
+        channel_id: Optional[str] = None,
+        handle: Optional[str] = None,
+        username: Optional[str] = None,
+        custom_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        通过 YouTube Data API v3 查询频道信息，并提取该频道的 uploads 播放列表 ID（UU...）
+        """
+        client = self._get_youtube_client()
+        if not client:
+            raise RuntimeError("YouTube API 客户端未就绪，请在设置中配置有效 API Key 及代理")
+
+        items = []
+        if channel_id:
+            req = client.channels().list(
+                part='snippet,contentDetails,statistics',
+                id=channel_id,
+                maxResults=1,
+            )
+            resp = youtube_monitor._execute_with_retry(req, f'channels.list (id={channel_id})')
+            items = resp.get('items', [])
+        elif handle:
+            req = client.channels().list(
+                part='snippet,contentDetails,statistics',
+                forHandle=handle,
+                maxResults=1,
+            )
+            resp = youtube_monitor._execute_with_retry(req, f'channels.list (forHandle={handle})')
+            items = resp.get('items', [])
+        elif username:
+            req = client.channels().list(
+                part='snippet,contentDetails,statistics',
+                forUsername=username,
+                maxResults=1,
+            )
+            resp = youtube_monitor._execute_with_retry(req, f'channels.list (forUsername={username})')
+            items = resp.get('items', [])
+        elif custom_name:
+            # 先尝试 forHandle，再尝试 forUsername，最后回退搜索
+            for query_key, query_val in (('forHandle', custom_name), ('forUsername', custom_name)):
+                try:
+                    req = client.channels().list(
+                        part='snippet,contentDetails,statistics',
+                        maxResults=1,
+                        **{query_key: query_val},
+                    )
+                    resp = youtube_monitor._execute_with_retry(req, f'channels.list ({query_key}={query_val})')
+                    items = resp.get('items', [])
+                    if items:
+                        break
+                except Exception:
+                    continue
+
+            if not items:
+                search_req = client.search().list(
+                    part='snippet',
+                    q=custom_name,
+                    type='channel',
+                    maxResults=1,
+                )
+                search_resp = youtube_monitor._execute_with_retry(search_req, f'search.list (channel={custom_name})')
+                search_items = search_resp.get('items', [])
+                if search_items:
+                    found_ch_id = (
+                        search_items[0].get('id', {}).get('channelId')
+                        or search_items[0].get('snippet', {}).get('channelId')
+                    )
+                    if found_ch_id:
+                        req = client.channels().list(
+                            part='snippet,contentDetails,statistics',
+                            id=found_ch_id,
+                            maxResults=1,
+                        )
+                        resp = youtube_monitor._execute_with_retry(req, f'channels.list (id={found_ch_id})')
+                        items = resp.get('items', [])
+
+        if not items:
+            target_label = handle or channel_id or username or custom_name or ''
+            raise ValueError(f"未能找到 YouTube 频道: {target_label}，请检查链接或频道标识是否正确")
+
+        item = items[0]
+        resolved_channel_id = item.get('id', channel_id or '')
+        snippet = item.get('snippet', {})
+        content_details = item.get('contentDetails', {})
+        statistics = item.get('statistics', {})
+        related_playlists = content_details.get('relatedPlaylists', {})
+        uploads_playlist_id = related_playlists.get('uploads', '')
+        if not uploads_playlist_id and resolved_channel_id.startswith('UC') and len(resolved_channel_id) == 24:
+            uploads_playlist_id = 'UU' + resolved_channel_id[2:]
+        if not uploads_playlist_id:
+            raise ValueError(f"未能获取到频道 {resolved_channel_id} 的上传视频列表")
+
+        thumbnails = snippet.get('thumbnails', {})
+        thumb_url = (
+            thumbnails.get('high', {}).get('url') or
+            thumbnails.get('medium', {}).get('url') or
+            thumbnails.get('default', {}).get('url') or ''
+        )
+        custom_url = snippet.get('customUrl') or handle or resolved_channel_id
+        try:
+            item_count = int(statistics.get('videoCount', 0) or 0)
+        except Exception:
+            item_count = 0
+
+        return {
+            'source_type': 'channel',
+            'playlist_id': uploads_playlist_id,
+            'channel_id': resolved_channel_id,
+            'source_input': custom_url,
+            'title': snippet.get('title', '未知频道'),
+            'description': snippet.get('description', ''),
+            'channel_title': snippet.get('title', ''),
+            'thumbnail_url': thumb_url,
+            'item_count': item_count,
+        }
+
+    def resolve_source_details(self, source_input: str) -> Dict[str, Any]:
+        """
+        统一解析 YouTube 播放列表或频道，并拉取对应的元信息
+        """
+        parsed = parse_youtube_source(source_input)
+        if not parsed:
+            raise ValueError("无法解析有效的 YouTube 播放列表或频道链接 / ID")
+
+        if parsed['source_type'] == 'playlist':
+            details = self.fetch_playlist_details(parsed['playlist_id'])
+            details.setdefault('source_type', 'playlist')
+            details.setdefault('source_input', parsed['playlist_id'])
+            return details
+
+        return self.fetch_channel_details(
+            channel_id=parsed.get('channel_id'),
+            handle=parsed.get('handle'),
+            username=parsed.get('username'),
+            custom_name=parsed.get('custom_name'),
+        )
 
     def create_monitor(
         self,
@@ -288,39 +679,91 @@ class PlaylistMonitorManager:
         title_pattern: Optional[str] = None,
         title_template: Optional[str] = None,
         translate_title: bool = False,
-        custom_tags: Optional[Any] = None
+        custom_tags: Optional[Any] = None,
+        name_filter_pattern: Optional[str] = None,
+        name_filter_case_sensitive: bool = False,
     ) -> Dict[str, Any]:
         """
-        创建新的 Playlist 监控
+        创建新的 YouTube 监控（支持播放列表或频道，允许同一源配置多条不同名称正则规则）
         """
-        clean_playlist_id = extract_playlist_id(playlist_id_input)
-        if not clean_playlist_id:
-            raise ValueError("无效的播放列表链接或 ID")
+        parsed_source = parse_youtube_source(playlist_id_input)
+        if not parsed_source:
+            raise ValueError("无效的 YouTube 播放列表或频道链接 / ID")
 
-        # 检查是否已存在
-        conn = get_db_connection()
-        try:
-            cursor = conn.cursor()
-            cursor.execute('SELECT * FROM playlist_monitors WHERE playlist_id = ?', (clean_playlist_id,))
-            existing = cursor.fetchone()
-            if existing:
-                raise ValueError(f"播放列表 {clean_playlist_id} 已经在监控列表中，无需重复添加")
-        finally:
-            conn.close()
+        source_type = parsed_source['source_type']
+        source_input_clean = parsed_source.get('source_input') or str(playlist_id_input).strip()
+        channel_id = parsed_source.get('channel_id') or None
+        clean_playlist_id = parsed_source.get('playlist_id')
 
-        # 尝试拉取 YouTube 元数据
-        title = custom_title or f"播放列表 {clean_playlist_id}"
+        # 校验名称正则过滤表达式合法性
+        safe_name_filter_pattern = str(name_filter_pattern).strip() if name_filter_pattern else None
+        is_name_filter_case_sensitive = 1 if bool(name_filter_case_sensitive) else 0
+        if safe_name_filter_pattern:
+            try:
+                re.compile(safe_name_filter_pattern)
+            except re.error as e:
+                raise ValueError(f"视频名称匹配正则表达式无效: {e}")
+
+        # 尝试拉取 YouTube 元数据并解析实际轮询的 playlist_id
+        title = custom_title or (f"频道 {source_input_clean}" if source_type == 'channel' else f"播放列表 {clean_playlist_id}")
         description = ""
         channel_title = ""
         thumbnail_url = ""
+
+        if source_type == 'playlist':
+            try:
+                details = self.fetch_playlist_details(clean_playlist_id)
+                title = custom_title or details.get('title') or title
+                description = details.get('description', '')
+                channel_title = details.get('channel_title', '')
+                thumbnail_url = details.get('thumbnail_url', '')
+                if details.get('channel_id'):
+                    channel_id = details.get('channel_id')
+            except Exception as e:
+                logger.warning(f"获取播放列表元信息失败，将使用默认信息创建: {str(e)}")
+        else:
+            try:
+                details = self.fetch_channel_details(
+                    channel_id=parsed_source.get('channel_id'),
+                    handle=parsed_source.get('handle'),
+                    username=parsed_source.get('username'),
+                    custom_name=parsed_source.get('custom_name'),
+                )
+                clean_playlist_id = details['playlist_id']
+                channel_id = details.get('channel_id') or channel_id
+                source_input_clean = details.get('source_input') or source_input_clean
+                title = custom_title or details.get('title') or title
+                description = details.get('description', '')
+                channel_title = details.get('channel_title', '')
+                thumbnail_url = details.get('thumbnail_url', '')
+            except Exception as e:
+                # 若是标准 UC... 24 位频道 ID，在离线/测试环境可优雅降级为对应 UU... uploads 列表
+                if channel_id and channel_id.startswith('UC') and len(channel_id) == 24:
+                    clean_playlist_id = 'UU' + channel_id[2:]
+                    logger.warning(f"获取频道元信息失败，已降级使用上传列表 {clean_playlist_id} 创建监控: {str(e)}")
+                else:
+                    raise ValueError(f"无法解析 YouTube 频道 ({source_input_clean}): {str(e)}")
+
+        if not clean_playlist_id:
+            raise ValueError("未能解析出有效的监控列表 ID")
+
+        # 检查是否已存在完全相同的（监控源 + 名称匹配规则 + 大小写设置）
+        conn = get_db_connection()
         try:
-            details = self.fetch_playlist_details(clean_playlist_id)
-            title = custom_title or details.get('title') or title
-            description = details.get('description', '')
-            channel_title = details.get('channel_title', '')
-            thumbnail_url = details.get('thumbnail_url', '')
-        except Exception as e:
-            logger.warning(f"获取播放列表元信息失败，将使用默认信息创建: {str(e)}")
+            cursor = conn.cursor()
+            cursor.execute('''
+                SELECT id, title FROM playlist_monitors
+                WHERE playlist_id = ?
+                  AND COALESCE(name_filter_pattern, '') = ?
+                  AND COALESCE(name_filter_case_sensitive, 0) = ?
+            ''', (clean_playlist_id, safe_name_filter_pattern or '', is_name_filter_case_sensitive))
+            existing = cursor.fetchone()
+            if existing:
+                raise ValueError(
+                    "已存在相同监控目标与名称匹配规则的监控配置，请勿重复添加（如需监控同一目标下的其他视频，请配置不同的名称正则表达式）"
+                )
+        finally:
+            conn.close()
 
         interval = max(5, int(check_interval_minutes or 30))
         concurrency = max(1, int(max_concurrency or 1))
@@ -342,7 +785,7 @@ class PlaylistMonitorManager:
             try:
                 re.compile(safe_title_pattern)
             except re.error as e:
-                raise ValueError(f"标题匹配正则表达式无效: {e}")
+                raise ValueError(f"标题替换正则表达式无效: {e}")
 
         # 标准化标签
         normalized_tags = _normalize_playlist_tags(custom_tags)
@@ -353,19 +796,23 @@ class PlaylistMonitorManager:
             cursor = conn.cursor()
             cursor.execute('''
                 INSERT INTO playlist_monitors (
-                    playlist_id, title, description, channel_title, thumbnail_url,
+                    playlist_id, source_type, source_input, channel_id,
+                    title, description, channel_title, thumbnail_url,
                     check_interval_minutes, max_concurrency, upload_target, enabled,
                     auto_upload, custom_description, bilibili_season_id, bilibili_section_id,
                     bilibili_season_title, task_interval_minutes, max_import_per_check,
-                    import_order, title_pattern, title_template, translate_title,
-                    custom_tags
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (clean_playlist_id, title, description, channel_title, thumbnail_url,
+                    import_order, title_pattern, title_template,
+                    name_filter_pattern, name_filter_case_sensitive,
+                    translate_title, custom_tags
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (clean_playlist_id, source_type, source_input_clean, channel_id,
+                  title, description, channel_title, thumbnail_url,
                   interval, concurrency, target, 1 if enabled else 0,
                   is_auto_upload, clean_custom_desc, safe_season_id, safe_section_id,
                   safe_season_title, safe_task_interval, safe_max_import, safe_import_order,
-                  safe_title_pattern, safe_title_template, is_translate_title,
-                  safe_custom_tags))
+                  safe_title_pattern, safe_title_template,
+                  safe_name_filter_pattern, is_name_filter_case_sensitive,
+                  is_translate_title, safe_custom_tags))
             monitor_id = cursor.lastrowid
             conn.commit()
         finally:
@@ -434,12 +881,12 @@ class PlaylistMonitorManager:
             conn.close()
 
     def _get_monitor_task_stats(self, conn, monitor_id: int, playlist_id: str) -> Dict[str, int]:
-        """统计该监控下的任务状态"""
+        """统计该监控下的任务状态（严格按 playlist_monitor_id 隔离，仅对历史无 monitor_id 任务按 playlist_id 兜底）"""
         cursor = conn.cursor()
         cursor.execute('''
             SELECT status, COUNT(*) 
             FROM tasks 
-            WHERE playlist_monitor_id = ? OR playlist_id = ?
+            WHERE playlist_monitor_id = ? OR (playlist_monitor_id IS NULL AND playlist_id = ?)
             GROUP BY status
         ''', (monitor_id, playlist_id))
         status_counts = dict(cursor.fetchall())
@@ -540,6 +987,46 @@ class PlaylistMonitorManager:
             fields.append('title_template = ?')
             params.append(tt if tt else None)
 
+        next_name_filter_pattern = monitor.get('name_filter_pattern')
+        next_name_filter_case_sensitive = 1 if bool(monitor.get('name_filter_case_sensitive', 0)) else 0
+
+        if 'name_filter_pattern' in update_data:
+            nfp = str(update_data['name_filter_pattern'] or '').strip()
+            if nfp:
+                try:
+                    re.compile(nfp)
+                except re.error as e:
+                    raise ValueError(f"视频名称匹配正则表达式无效: {e}")
+            next_name_filter_pattern = nfp if nfp else None
+            fields.append('name_filter_pattern = ?')
+            params.append(next_name_filter_pattern)
+
+        if 'name_filter_case_sensitive' in update_data:
+            raw_cs = update_data['name_filter_case_sensitive']
+            if isinstance(raw_cs, str):
+                cs_val = 1 if raw_cs.lower() in ('1', 'true', 'yes') else 0
+            else:
+                cs_val = 1 if bool(raw_cs) else 0
+            next_name_filter_case_sensitive = cs_val
+            fields.append('name_filter_case_sensitive = ?')
+            params.append(cs_val)
+
+        if 'name_filter_pattern' in update_data or 'name_filter_case_sensitive' in update_data:
+            dup_conn = get_db_connection()
+            try:
+                dup_cursor = dup_conn.cursor()
+                dup_cursor.execute('''
+                    SELECT id FROM playlist_monitors
+                    WHERE id != ?
+                      AND playlist_id = ?
+                      AND COALESCE(name_filter_pattern, '') = ?
+                      AND COALESCE(name_filter_case_sensitive, 0) = ?
+                ''', (monitor_id, monitor['playlist_id'], next_name_filter_pattern or '', next_name_filter_case_sensitive))
+                if dup_cursor.fetchone():
+                    raise ValueError("已存在相同监控目标与名称匹配规则的其他监控配置，请调整名称正则或大小写设置")
+            finally:
+                dup_conn.close()
+
         if 'translate_title' in update_data:
             tt_val = 1 if bool(update_data['translate_title']) else 0
             fields.append('translate_title = ?')
@@ -597,25 +1084,27 @@ class PlaylistMonitorManager:
             cursor.execute('DELETE FROM playlist_monitors WHERE id = ?', (monitor_id,))
             cursor.execute('DELETE FROM playlist_monitor_history WHERE monitor_id = ?', (monitor_id,))
             if delete_tasks:
-                cursor.execute('DELETE FROM tasks WHERE playlist_monitor_id = ? OR playlist_id = ?', 
-                               (monitor_id, monitor['playlist_id']))
+                cursor.execute(
+                    'DELETE FROM tasks WHERE playlist_monitor_id = ? OR (playlist_monitor_id IS NULL AND playlist_id = ?)',
+                    (monitor_id, monitor['playlist_id'])
+                )
             else:
                 cursor.execute('UPDATE tasks SET playlist_monitor_id = NULL WHERE playlist_monitor_id = ?', (monitor_id,))
             conn.commit()
         finally:
             conn.close()
 
-        logger.info(f"已删除 Playlist 监控: ID {monitor_id}")
+        logger.info(f"已删除 YouTube 监控: ID {monitor_id}")
         return True
 
     def check_playlist(self, monitor_id: int, auto_add: bool = True) -> Dict[str, Any]:
         """
-        执行一次检测：利用 YouTube Data API v3 读取播放列表并入库新任务
-        （彻底解除连接事务嵌套，防止 SQLite database is locked）
+        执行一次检测：利用 YouTube Data API v3 读取监控列表（播放列表或频道上传列表），
+        按名称正则过滤后入库新任务（彻底解除连接事务嵌套，防止 SQLite database is locked）。
         """
         with self._check_lock:
             if monitor_id in self._active_check_monitors:
-                return {'success': False, 'message': '当前已有该播放列表的检测正在运行中，请勿重复操作', 'new_tasks_count': 0}
+                return {'success': False, 'message': '当前已有该监控的检测正在运行中，请勿重复操作', 'new_tasks_count': 0}
             self._active_check_monitors.add(monitor_id)
 
         try:
@@ -630,10 +1119,28 @@ class PlaylistMonitorManager:
                 return {'success': False, 'message': err_msg, 'new_tasks_count': 0}
 
             playlist_id = monitor['playlist_id']
+            source_type = (monitor.get('source_type') or 'playlist').strip().lower()
+            source_label = '频道' if source_type == 'channel' else '播放列表'
             upload_target = 'bilibili'  # 默认并固定投稿目标为 bilibili
             auto_upload = bool(monitor.get('auto_upload', 1) if monitor.get('auto_upload') is not None else 1)
             custom_description = monitor.get('custom_description', '')
-            logger.info(f"开始检测 Playlist 监控 (ID: {monitor_id}, Playlist: {playlist_id}, 自动投稿: {auto_upload})...")
+            name_filter_pattern = str(monitor.get('name_filter_pattern') or '').strip()
+            name_filter_case_sensitive = bool(monitor.get('name_filter_case_sensitive', 0))
+
+            compiled_name_filter = None
+            if name_filter_pattern:
+                try:
+                    flags = 0 if name_filter_case_sensitive else re.IGNORECASE
+                    compiled_name_filter = re.compile(name_filter_pattern, flags)
+                except re.error as re_err:
+                    err_msg = f"视频名称匹配正则表达式无效: {re_err}"
+                    self._record_check_status(monitor_id, 'failed', err_msg)
+                    return {'success': False, 'message': err_msg, 'new_tasks_count': 0}
+
+            logger.info(
+                f"开始检测 YouTube 监控 (ID: {monitor_id}, 类型: {source_type}, List: {playlist_id}, "
+                f"名称正则: {name_filter_pattern or '全部'}, 区分大小写: {name_filter_case_sensitive}, 自动投稿: {auto_upload})..."
+            )
 
             # 1. 独立开启短连接读出该 monitor 历史上已添加的 video_id，读完立刻关闭连接释放锁
             conn = get_db_connection()
@@ -668,11 +1175,13 @@ class PlaylistMonitorManager:
                     break
 
             total_found = len(all_items)
-            logger.info(f"Playlist {playlist_id} 共拉取到 {total_found} 个项目")
+            logger.info(f"YouTube 监控 {playlist_id} 共拉取到 {total_found} 个项目")
 
-            # 3. 筛选新视频及更新已有视频的真实发布时间
+            # 3. 名称正则过滤 + 筛选新视频 + 更新已有视频的真实发布时间
             new_videos = []
             existing_videos_to_fix = []
+            matched_total_count = 0
+            filtered_out_count = 0
             for item in all_items:
                 snippet = item.get('snippet', {})
                 content_details = item.get('contentDetails', {})
@@ -687,15 +1196,27 @@ class PlaylistMonitorManager:
                 # snippet.publishedAt 仅是视频加入播放列表的时间！
                 real_published_at = content_details.get('videoPublishedAt') or snippet.get('publishedAt', '')
 
-                if v_id not in recorded_video_ids:
-                    new_videos.append({
-                        'video_id': v_id,
-                        'title': v_title,
-                        'published_at': real_published_at,
-                    })
-                else:
+                # 若已入库历史，先保留时间修正（即使后续改过正则也不影响已入库任务时间同步）
+                if v_id in recorded_video_ids:
+                    if compiled_name_filter is None or compiled_name_filter.search(v_title or ''):
+                        matched_total_count += 1
+                    else:
+                        filtered_out_count += 1
                     if real_published_at:
                         existing_videos_to_fix.append((real_published_at, monitor_id, v_id))
+                    continue
+
+                # 名称正则过滤：未匹配的视频直接跳过且不写入历史，方便后续修改正则后重新补抓
+                if compiled_name_filter is not None and not compiled_name_filter.search(v_title or ''):
+                    filtered_out_count += 1
+                    continue
+
+                matched_total_count += 1
+                new_videos.append({
+                    'video_id': v_id,
+                    'title': v_title,
+                    'published_at': real_published_at,
+                })
 
             # 对历史上已录入但时间可能有误的视频，自动同步修正为真实发布时间
             if existing_videos_to_fix:
@@ -712,7 +1233,8 @@ class PlaylistMonitorManager:
                         u_cursor.execute('''
                             UPDATE tasks
                             SET video_published_at = ?
-                            WHERE (playlist_monitor_id = ? OR playlist_id = ?) AND (youtube_url = ? OR youtube_url LIKE ?)
+                            WHERE (playlist_monitor_id = ? OR (playlist_monitor_id IS NULL AND playlist_id = ?))
+                              AND (youtube_url = ? OR youtube_url LIKE ?)
                         ''', (r_pub, m_id, playlist_id, v_url, f"%{v_id}%"))
                     u_conn.commit()
                 except Exception as ex:
@@ -734,7 +1256,10 @@ class PlaylistMonitorManager:
                 new_videos.sort(key=_get_pub_key, reverse=False)
 
             total_new_candidates = len(new_videos)
-            logger.info(f"Playlist {playlist_id} 发现 {total_new_candidates} 个新视频待入库 (排序: {import_order}, 单次上限: {max_import})")
+            logger.info(
+                f"YouTube 监控 {playlist_id} 名称正则命中 {matched_total_count} 个（跳过 {filtered_out_count} 个），"
+                f"发现 {total_new_candidates} 个新视频待入库 (排序: {import_order}, 单次上限: {max_import})"
+            )
 
             # 若配置了单次导入上限（> 0），则截取前 N 个导入，其余留待后续检测周期继续平滑导入
             videos_to_import = new_videos
@@ -742,7 +1267,7 @@ class PlaylistMonitorManager:
             if max_import > 0 and len(new_videos) > max_import:
                 videos_to_import = new_videos[:max_import]
                 remaining_pending_import = len(new_videos) - max_import
-                logger.info(f"Playlist {playlist_id} 超过单次导入限制 {max_import}，本次截取前 {len(videos_to_import)} 个入库，剩余 {remaining_pending_import} 个待下次导入")
+                logger.info(f"YouTube 监控 {playlist_id} 超过单次导入限制 {max_import}，本次截取前 {len(videos_to_import)} 个入库，剩余 {remaining_pending_import} 个待下次导入")
 
             task_options = self.get_task_creation_options(monitor_id) or {}
             # 4. 入库新任务（注意：绝不持有未提交连接，各操作独立短事务完成）
@@ -783,10 +1308,26 @@ class PlaylistMonitorManager:
                         h_conn.close()
 
             # 5. 更新检测状态与视频总数
-            if remaining_pending_import > 0:
-                succ_msg = f"检测完成：播放列表共 {total_found} 个视频，发现 {total_new_candidates} 个新视频，本次导入前 {added_count} 个任务（剩余 {remaining_pending_import} 个将在后续周期自动导入）"
+            if name_filter_pattern:
+                if remaining_pending_import > 0:
+                    succ_msg = (
+                        f"检测完成：{source_label}共 {total_found} 个视频，名称正则命中 {matched_total_count} 个，"
+                        f"发现 {total_new_candidates} 个新视频，本次导入前 {added_count} 个任务"
+                        f"（剩余 {remaining_pending_import} 个将在后续周期自动导入）"
+                    )
+                else:
+                    succ_msg = (
+                        f"检测完成：{source_label}共 {total_found} 个视频，名称正则命中 {matched_total_count} 个，"
+                        f"本次新增 {added_count} 个任务"
+                    )
             else:
-                succ_msg = f"检测完成：播放列表共 {total_found} 个视频，本次新增 {added_count} 个任务"
+                if remaining_pending_import > 0:
+                    succ_msg = (
+                        f"检测完成：{source_label}共 {total_found} 个视频，发现 {total_new_candidates} 个新视频，"
+                        f"本次导入前 {added_count} 个任务（剩余 {remaining_pending_import} 个将在后续周期自动导入）"
+                    )
+                else:
+                    succ_msg = f"检测完成：{source_label}共 {total_found} 个视频，本次新增 {added_count} 个任务"
             self._record_check_status(monitor_id, 'success', succ_msg, total_videos_found=total_found)
 
             return {
@@ -794,6 +1335,8 @@ class PlaylistMonitorManager:
                 'message': succ_msg,
                 'new_tasks_count': added_count,
                 'total_found': total_found,
+                'matched_count': matched_total_count,
+                'filtered_out_count': filtered_out_count,
                 'remaining_to_import': remaining_pending_import,
             }
 
@@ -874,8 +1417,8 @@ class PlaylistMonitorManager:
         try:
             cursor = conn.cursor()
 
-            # 构建查询条件
-            where_clauses = ['(tasks.playlist_monitor_id = ? OR tasks.playlist_id = ?)']
+            # 构建查询条件（严格按 playlist_monitor_id 隔离，兼容历史未带 monitor_id 的任务）
+            where_clauses = ['(tasks.playlist_monitor_id = ? OR (tasks.playlist_monitor_id IS NULL AND tasks.playlist_id = ?))']
             params: List[Any] = [monitor_id, playlist_id]
 
             if status and status.strip():
@@ -921,6 +1464,11 @@ class PlaylistMonitorManager:
                     'id': monitor['id'],
                     'title': monitor['title'],
                     'playlist_id': monitor['playlist_id'],
+                    'source_type': monitor.get('source_type') or 'playlist',
+                    'source_input': monitor.get('source_input') or monitor['playlist_id'],
+                    'channel_id': monitor.get('channel_id'),
+                    'name_filter_pattern': monitor.get('name_filter_pattern'),
+                    'name_filter_case_sensitive': bool(monitor.get('name_filter_case_sensitive', 0)),
                     'max_concurrency': monitor['max_concurrency'],
                     'check_interval_minutes': monitor['check_interval_minutes'],
                     'task_interval_minutes': monitor.get('task_interval_minutes', 15),
@@ -1095,7 +1643,8 @@ def get_playlist_interval_cooling_info(monitor_id: Optional[int] = None, playlis
             if not last_dt:
                 cursor.execute('''
                     SELECT MAX(updated_at) FROM tasks 
-                    WHERE (playlist_monitor_id = ? OR playlist_id = ?) AND status = 'completed'
+                    WHERE (playlist_monitor_id = ? OR (playlist_monitor_id IS NULL AND playlist_id = ?))
+                      AND status = 'completed'
                 ''', (m_id, p_id))
                 t_row = cursor.fetchone()
                 if t_row and t_row[0]:

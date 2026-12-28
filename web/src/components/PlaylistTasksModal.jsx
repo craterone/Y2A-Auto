@@ -54,7 +54,7 @@ export function PlaylistTasksModal({ monitor, onClose, showToast }) {
         setStats(res.stats || {});
       }
     } catch (err) {
-      showToast(err.message || '获取播放列表任务失败', 'error');
+      showToast(err.message || '获取监控任务失败', 'error');
     } finally {
       setIsLoading(false);
     }
@@ -130,14 +130,19 @@ export function PlaylistTasksModal({ monitor, onClose, showToast }) {
           alignItems: 'center',
         }}>
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              <span style={{ fontSize: '1.2rem' }}>📑</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: '1.2rem' }}>{monitor?.source_type === 'channel' ? '📺' : '📑'}</span>
               <h3 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 600 }}>
-                {monitor?.title || '播放列表任务'}
+                {monitor?.title || 'YouTube 监控任务'}
               </h3>
               <span className="badge" style={{ background: 'rgba(255, 255, 255, 0.08)', color: 'var(--text-dim)' }}>
-                ID: {monitor?.playlist_id}
+                {monitor?.source_type === 'channel' ? '频道: ' : 'ID: '}{monitor?.source_input || monitor?.playlist_id}
               </span>
+              {Boolean(monitor?.name_filter_pattern) && (
+                <span className="badge" style={{ background: 'rgba(14, 165, 233, 0.16)', color: '#38bdf8', border: '1px solid rgba(14, 165, 233, 0.3)' }}>
+                  🎯 /{monitor.name_filter_pattern}/{monitor.name_filter_case_sensitive ? '' : 'i'}
+                </span>
+              )}
             </div>
             <div style={{ fontSize: '0.8rem', color: 'var(--text-dim)', marginTop: '4px' }}>
               最大并发: {monitor?.max_concurrency || 1} · 检测周期: {monitor?.check_interval_minutes || 30} mins · 自动翻译标题: {monitor?.translate_title ? '开启' : '关闭'}
@@ -268,14 +273,14 @@ export function PlaylistTasksModal({ monitor, onClose, showToast }) {
           {isLoading && tasks.length === 0 ? (
             <div style={{ textAlign: 'center', padding: '40px 0', color: 'var(--text-dim)' }}>
               <div className="spinner" style={{ width: '28px', height: '28px', margin: '0 auto 12px' }} />
-              <span>正在加载该播放列表任务...</span>
+              <span>正在加载该监控任务...</span>
             </div>
           ) : tasks.length === 0 ? (
             <div style={{ textAlign: 'center', padding: '48px 0', color: 'var(--text-dim)' }}>
               <div style={{ fontSize: '2.5rem', marginBottom: '8px' }}>📭</div>
-              <p style={{ margin: 0, fontSize: '0.95rem' }}>该 Playlist 下暂未生成任何任务</p>
+              <p style={{ margin: 0, fontSize: '0.95rem' }}>该 YouTube 监控下暂未生成任何任务</p>
               <span style={{ fontSize: '0.8rem', opacity: 0.7 }}>
-                点击外部的“立即检测”按钮可立刻扫描抓取该播放列表中的视频
+                点击外部的“立即检测”按钮可立刻扫描抓取该监控目标中符合条件的视频
               </span>
             </div>
           ) : (

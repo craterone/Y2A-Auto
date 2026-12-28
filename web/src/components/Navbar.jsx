@@ -93,8 +93,8 @@ export function Navbar({ authState, onLogout, onOpenLogin, activeTab, onTabChang
               whiteSpace: 'nowrap',
             }}
           >
-            <span>📑</span>
-            <span>Playlist 监控</span>
+            <span>📡</span>
+            <span>YouTube 监控</span>
           </button>
         </div>
 

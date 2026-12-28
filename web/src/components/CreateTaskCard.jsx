@@ -162,17 +162,17 @@ export function CreateTaskCard({
               onClick={() => setTaskPattern('playlist_monitor')}
               disabled={isSubmitting}
             >
-              <span>🧩</span> Pattern 模式（套用 Playlist 监控）
+              <span>🧩</span> Pattern 模式（套用 YouTube 监控）
             </button>
           </div>
           <div className="form-hint">
             {isPatternMode
-              ? '按所选 Playlist 监控检测到新视频时的相同规则处理（自动翻译、标题替换、合集、标签、发布等）'
+              ? '按所选 YouTube 监控检测到新视频时的相同规则处理（自动翻译、标题替换、合集、标签、发布等）'
               : '使用系统默认流程处理当前任务，可手动指定 Bilibili 合集归属'}
           </div>
         </div>
 
-        {/* Pattern 模式：选择现有 Playlist 监控 */}
+        {/* Pattern 模式：选择现有 YouTube 监控 */}
         {isPatternMode ? (
           <div className="form-group" style={{
             background: 'rgba(139, 92, 246, 0.06)',
@@ -183,7 +183,7 @@ export function CreateTaskCard({
           }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
               <label className="form-label" htmlFor="pattern-monitor-select" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <span>📡</span> 选择现有 Playlist 监控
+                <span>📡</span> 选择现有 YouTube 监控
               </label>
               {onRefreshMonitors && (
                 <button
@@ -192,7 +192,7 @@ export function CreateTaskCard({
                   onClick={onRefreshMonitors}
                   disabled={loadingMonitors || isSubmitting}
                   style={{ padding: '2px 8px', fontSize: '0.75rem', height: '26px' }}
-                  title="刷新 Playlist 监控列表"
+                  title="刷新 YouTube 监控列表"
                 >
                   {loadingMonitors ? '加载中...' : '🔄 刷新监控'}
                 </button>
@@ -208,17 +208,20 @@ export function CreateTaskCard({
               required={isPatternMode}
               style={{ width: '100%', background: 'rgba(15, 23, 42, 0.6)' }}
             >
-              <option value="">请选择要套用的 Playlist 监控...</option>
+              <option value="">请选择要套用的 YouTube 监控...</option>
               {monitors.map((m) => (
                 <option key={m.id} value={m.id}>
-                  {m.title || m.playlist_id} ({m.playlist_id}){m.enabled ? '' : ' [已停用]'}
+                  {m.title || m.source_input || m.playlist_id}
+                  {m.name_filter_pattern ? ` [/${m.name_filter_pattern}/${m.name_filter_case_sensitive ? '' : 'i'}]` : ''}
+                  {` (${m.source_input || m.playlist_id})`}
+                  {m.enabled ? '' : ' [已停用]'}
                 </option>
               ))}
             </select>
 
             {monitors.length === 0 && !loadingMonitors && (
               <div className="form-hint" style={{ marginTop: '6px', color: '#fbbf24' }}>
-                暂无可用的 Playlist 监控，请先在“Playlist 监控”页面创建一个监控配置。
+                暂无可用的 YouTube 监控，请先在“YouTube 监控”页面创建一个监控配置。
               </div>
             )}
 
@@ -238,6 +241,11 @@ export function CreateTaskCard({
                 <div style={{ color: '#e2e8f0', fontWeight: '600', marginBottom: '2px' }}>
                   将沿用以下监控处理规则：
                 </div>
+                {selectedMonitor.name_filter_pattern && (
+                  <div>
+                    • 名称正则过滤：/{selectedMonitor.name_filter_pattern}/{selectedMonitor.name_filter_case_sensitive ? '' : 'i'}（{selectedMonitor.name_filter_case_sensitive ? '区分大小写' : '忽略大小写'}）
+                  </div>
+                )}
                 <div>• 目标平台：{selectedMonitor.upload_target || 'bilibili'}</div>
                 <div>• 自动翻译标题：{selectedMonitor.translate_title ? '开启' : '关闭'}</div>
                 <div>
