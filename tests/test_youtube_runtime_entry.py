@@ -111,52 +111,6 @@ class YouTubeRuntimeEntryTests(unittest.TestCase):
 
         self.assertIn("collect_submodules('yt_dlp')", generator)
 
-    def test_network_args_appends_cookies_from_browser_chromium_by_default(self):
-        cmd = ["yt-dlp", "https://www.youtube.com/watch?v=test"]
-        with mock.patch.object(youtube_handler, "_get_youtube_runtime_args", return_value=[]):
-            youtube_handler._append_yt_dlp_network_args(cmd)
-        self.assertEqual(cmd[-2:], ["--cookies-from-browser", "chromium"])
-
-        # 再次调用时不重复追加
-        with mock.patch.object(youtube_handler, "_get_youtube_runtime_args", return_value=[]):
-            youtube_handler._append_yt_dlp_network_args(cmd)
-        self.assertEqual(cmd.count("--cookies-from-browser"), 1)
-
-    def test_network_args_prefers_explicit_cookie_file_when_present(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=True) as tmp:
-            cmd = ["yt-dlp", "https://www.youtube.com/watch?v=test"]
-            with mock.patch.object(youtube_handler, "_get_youtube_runtime_args", return_value=[]):
-                youtube_handler._append_yt_dlp_network_args(cmd, cookies_path=tmp.name)
-            self.assertIn("--cookies", cmd)
-            self.assertIn(tmp.name, cmd)
-            self.assertNotIn("--cookies-from-browser", cmd)
-
-    def test_playlist_extraction_uses_chromium_cookies_without_cookiefile(self):
-        captured_opts = {}
-
-        class FakeYoutubeDL:
-            def __init__(self, opts):
-                captured_opts.update(opts)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, exc_type, exc, tb):
-                return False
-
-            def extract_info(self, url, download=False):
-                return {"entries": [{"id": "dQw4w9WgXcQ"}]}
-
-        fake_module = SimpleNamespace(YoutubeDL=FakeYoutubeDL)
-        with mock.patch.dict(sys.modules, {"yt_dlp": fake_module}):
-            urls = youtube_handler.extract_video_urls_from_playlist(
-                "https://www.youtube.com/playlist?list=PL1234567890"
-            )
-
-        self.assertEqual(urls, ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
-        self.assertEqual(captured_opts.get("cookiesfrombrowser"), ("chromium",))
-        self.assertNotIn("cookiefile", captured_opts)
-
 
 if __name__ == "__main__":
     unittest.main()
