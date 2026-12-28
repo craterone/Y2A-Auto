@@ -15,7 +15,9 @@ from .adapters import (
     ALL_CHANNELS,
     CHANNEL_LABELS,
     NotificationSendError,
+    are_notifications_suppressed,
     build_notifier_registry,
+    is_test_environment,
     iter_enabled_channel_ids,
 )
 from .models import EVENT_CONFIG_KEY_MAP, NotificationEvent, NotificationMessage
@@ -88,8 +90,10 @@ class NotificationService:
         self._stop_event = threading.Event()
         self._worker_thread = None
 
-        self.init_db()
-        if start_worker:
+        suppressed = are_notifications_suppressed()
+        if not suppressed or db_path is not None:
+            self.init_db()
+        if start_worker and not suppressed:
             self._start_worker()
 
     def init_db(self) -> None:
@@ -136,6 +140,9 @@ class NotificationService:
         return conn
 
     def emit(self, event: NotificationEvent) -> int:
+        if are_notifications_suppressed():
+            logger.debug("测试环境或禁用开关生效，跳过通知入队: %s", event.event_type)
+            return 0
         config = dict(self.config or {})
         if not is_notification_event_enabled(config, event.event_type):
             return 0
@@ -190,6 +197,10 @@ class NotificationService:
         if missing_fields:
             readable = "、".join(missing_fields)
             raise ValueError(f"{CHANNEL_LABELS.get(channel_id, channel_id)} 配置不完整：缺少 {readable}")
+
+        if are_notifications_suppressed():
+            logger.debug("测试环境或禁用开关生效，跳过测试消息发送: %s", channel_id)
+            return
 
         now_text = _current_ts()
         channel_label = CHANNEL_LABELS.get(channel_id, channel_id)
@@ -299,6 +310,9 @@ class NotificationService:
                 return dict(row)
 
     def _deliver_row(self, row: dict[str, Any]) -> None:
+        if are_notifications_suppressed():
+            logger.debug("测试环境或禁用开关生效，跳过通知投递: %s", row.get("id"))
+            return
         channel_id = str(row.get("channel") or "").strip()
         event_type = str(row.get("event_type") or "").strip()
         notifier = self._registry.get(channel_id)
@@ -368,12 +382,19 @@ class NotificationService:
 
 def get_global_notification_service(config: dict[str, Any] | None = None) -> NotificationService:
     global _global_notification_service
+    suppressed = are_notifications_suppressed()
     with _global_notification_lock:
         if _global_notification_service is None:
             if config is None:
-                from ..config_manager import load_config
-                config = load_config()
-            _global_notification_service = NotificationService(config=config)
+                if suppressed:
+                    config = {}
+                else:
+                    from ..config_manager import load_config
+                    config = load_config()
+            _global_notification_service = NotificationService(
+                config=config,
+                start_worker=not suppressed,
+            )
         elif config is not None:
             _global_notification_service.refresh_config(config)
         return _global_notification_service
@@ -388,6 +409,9 @@ def shutdown_global_notification_service() -> None:
 
 
 def emit_notification_event(event: NotificationEvent) -> int:
+    if are_notifications_suppressed():
+        logger.debug("测试环境或禁用开关生效，跳过事件通知: %s", event.event_type)
+        return 0
     try:
         service = get_global_notification_service()
         return service.emit(event)
