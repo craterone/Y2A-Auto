@@ -520,6 +520,9 @@ def api_create_playlist_monitor():
         "custom_description": "统一简介",                # 可选，所有视频投稿时统一使用的简介
         "name_filter_pattern": "Part\\s+\\d+",          # 可选，视频名称正则匹配（仅处理匹配到的视频）
         "name_filter_case_sensitive": false,            # 可选，名称正则是否区分大小写，默认false（忽略大小写）
+        "create_bilibili_season": false,                # 可选，是否直接使用 YouTube 播放列表信息创建并绑定新的 Bilibili 合集
+        "bilibili_season_title": "可选覆盖合集标题",     # 可选，创建合集时自定义标题（留空则使用 YouTube 播放列表标题）
+        "bilibili_season_desc": "可选覆盖合集简介",      # 可选，创建合集时自定义简介（留空则使用 YouTube 播放列表简介）
         "enabled": true,                                # 可选，是否启用监控，默认true
         "custom_title": "我的监控"                       # 可选，自定义名称
     }
@@ -544,6 +547,12 @@ def api_create_playlist_monitor():
         bilibili_season_id = data.get('bilibili_season_id')
         bilibili_section_id = data.get('bilibili_section_id')
         bilibili_season_title = data.get('bilibili_season_title')
+        bilibili_season_desc = data.get('bilibili_season_desc')
+        raw_create_season = data.get('create_bilibili_season', False)
+        if isinstance(raw_create_season, str):
+            create_bilibili_season = raw_create_season.lower() in ('1', 'true', 'yes')
+        else:
+            create_bilibili_season = bool(raw_create_season) if raw_create_season is not None else False
         task_interval_minutes = data.get('task_interval_minutes', 15)
         max_import_per_check = data.get('max_import_per_check', 10)
         import_order = data.get('import_order', 'asc')
@@ -574,6 +583,8 @@ def api_create_playlist_monitor():
             bilibili_season_id=bilibili_season_id,
             bilibili_section_id=bilibili_section_id,
             bilibili_season_title=bilibili_season_title,
+            create_bilibili_season=create_bilibili_season,
+            bilibili_season_desc=bilibili_season_desc,
             task_interval_minutes=task_interval_minutes,
             max_import_per_check=max_import_per_check,
             import_order=import_order,
@@ -585,9 +596,13 @@ def api_create_playlist_monitor():
             name_filter_case_sensitive=name_filter_case_sensitive,
         )
 
+        msg = f"成功添加 YouTube 监控：{monitor.get('title', '')}"
+        if create_bilibili_season and monitor.get('bilibili_season_id'):
+            msg = f"{msg}，已创建并绑定 Bilibili 合集：{monitor.get('bilibili_season_title') or monitor.get('bilibili_season_id')}"
+
         return jsonify({
             'success': True,
-            'message': f"成功添加 YouTube 监控：{monitor.get('title', '')}",
+            'message': msg,
             'monitor': monitor
         }), 201
 
@@ -650,9 +665,18 @@ def api_update_playlist_monitor(monitor_id):
             data = request.form.to_dict()
 
         updated = playlist_monitor_manager.update_monitor(monitor_id, data)
+        raw_create_season = data.get('create_bilibili_season', False)
+        created_flag = (
+            raw_create_season.lower() in ('1', 'true', 'yes')
+            if isinstance(raw_create_season, str)
+            else bool(raw_create_season)
+        )
+        msg = '监控配置已更新'
+        if created_flag and updated.get('bilibili_season_id'):
+            msg = f"监控配置已更新，已创建并绑定 Bilibili 合集：{updated.get('bilibili_season_title') or updated.get('bilibili_season_id')}"
         return jsonify({
             'success': True,
-            'message': '监控配置已更新',
+            'message': msg,
             'monitor': updated
         }), 200
     except ValueError as ve:
@@ -799,6 +823,80 @@ def api_get_bilibili_seasons():
         return jsonify({
             'success': False,
             'message': f"获取合集失败: {str(e)}"
+        }), 500
+
+
+@api_bp.route('/bilibili/seasons', methods=['POST'])
+@api_login_required
+def api_create_bilibili_season():
+    """
+    RESTful API: 创建新的 Bilibili 稿件合集
+    Body (JSON):
+    {
+        "title": "合集标题",            # 若提供 source_input / playlist_id 则可省略，自动读取 YouTube 播放列表标题
+        "desc": "合集简介",             # 可选，留空时若提供 YouTube 源则自动读取简介
+        "cover_url": "https://...",    # 可选，远端封面图链接（自动下载并上传到 B 站图床）
+        "source_input": "PL... / URL"  # 可选，直接传入 YouTube 播放列表或频道链接/ID，自动读取标题、简介、封面创建合集
+    }
+    """
+    try:
+        from modules.bilibili_season import create_season
+        from modules.playlist_monitor import playlist_monitor_manager
+
+        data = request.get_json(silent=True) or {}
+        if not data and request.form:
+            data = request.form.to_dict()
+
+        source_input = str(data.get('source_input') or data.get('playlist_id') or data.get('url') or '').strip()
+        title = str(data.get('title') or '').strip()
+        desc = data.get('desc') if 'desc' in data else data.get('description')
+        cover = str(data.get('cover') or '').strip()
+        cover_url = str(data.get('cover_url') or '').strip()
+
+        if source_input:
+            details = playlist_monitor_manager.resolve_source_details(source_input)
+            if not title:
+                title = str(details.get('title') or '').strip()
+            if desc is None or not str(desc).strip():
+                desc = str(details.get('description') or '').strip()
+            if not cover and not cover_url:
+                cover_url = str(details.get('thumbnail_url') or '').strip()
+
+        if not title:
+            return jsonify({
+                'success': False,
+                'message': '合集标题不能为空（或请提供有效的 YouTube 播放列表链接/ID）'
+            }), 400
+
+        cookie_file, proxy_url = playlist_monitor_manager._resolve_bilibili_cookie_and_proxy()
+        season = create_season(
+            title=title,
+            desc=str(desc or '').strip(),
+            cover=cover,
+            cover_url=cover_url or None,
+            cookie_file=cookie_file,
+            proxy_url=proxy_url,
+        )
+        return jsonify({
+            'success': True,
+            'message': f"成功创建 Bilibili 合集：{season.get('title', '')}",
+            'season': season,
+        }), 201
+    except FileNotFoundError:
+        return jsonify({
+            'success': False,
+            'message': '未找到 Bilibili Cookie 文件，请在系统设置中登录 Bilibili'
+        }), 404
+    except ValueError as ve:
+        return jsonify({
+            'success': False,
+            'message': str(ve)
+        }), 400
+    except Exception as e:
+        logger.error(f"创建 Bilibili 合集失败: {e}", exc_info=True)
+        return jsonify({
+            'success': False,
+            'message': f"创建合集失败: {str(e)}"
         }), 500
 
 

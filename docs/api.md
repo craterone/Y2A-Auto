@@ -123,6 +123,42 @@
 
 - **错误码**：`404`（未找到 Cookie 文件）、`400`（参数/Cookie 校验失败）、`500`（服务端异常）。
 
+### 2.2.1 创建 Bilibili 稿件合集
+
+支持手动指定标题/简介/封面，或直接传入 YouTube 播放列表/频道链接或 ID 自动提取标题、简介与封面图并创建合集。
+
+- **路径**：`POST /api/bilibili/seasons`
+- **鉴权**：需要
+- **请求体**（JSON）：
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `title` | string | 条件必填 | 合集标题；若提供 `source_input` / `playlist_id` 可留空（自动使用 YouTube 播放列表标题） |
+| `desc` | string | 否 | 合集简介；留空且提供 YouTube 源时自动使用播放列表简介 |
+| `cover_url` | string | 否 | 远端封面图 URL（如 YouTube 缩略图），自动下载并上传至 B 站图床 |
+| `source_input` | string | 否 | YouTube 播放列表或频道链接 / ID（亦兼容 `playlist_id` / `url`） |
+
+- **成功响应（201 Created）**：
+
+```json
+{
+  "success": true,
+  "message": "成功创建 Bilibili 合集：示例合集",
+  "season": {
+    "season_id": 123456,
+    "section_id": 654321,
+    "title": "示例合集",
+    "desc": "合集简介",
+    "cover": "https://i0.hdslb.com/bfs/archive/xxxx.jpg",
+    "sections": [
+      { "section_id": 654321, "title": "正片", "order": 1, "ep_count": 0 }
+    ]
+  }
+}
+```
+
+> 在创建或更新 YouTube 监控（`POST /api/playlist-monitors`、`PUT /api/playlist-monitors/<id>`）时，也可直接传入 `"create_bilibili_season": true`（以及可选的 `bilibili_season_title` / `bilibili_season_desc` 覆盖项），自动使用 YouTube 播放列表信息创建新合集并绑定至该监控，后续检测投稿的视频将自动收录入该新合集中。
+
 ---
 
 ### 2.3 直传视频到 Bilibili（同步）

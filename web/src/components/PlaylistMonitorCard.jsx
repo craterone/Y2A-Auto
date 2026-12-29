@@ -2,6 +2,8 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../api';
 import { PlaylistTagInput } from './PlaylistTagInput';
 
+const CREATE_NEW_SEASON_VALUE = '__create_bilibili_season__';
+
 export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
   const [playlistId, setPlaylistId] = useState('');
   const [checkInterval, setCheckInterval] = useState(30);
@@ -23,6 +25,8 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
   const [seasons, setSeasons] = useState([]);
   const [loadingSeasons, setLoadingSeasons] = useState(false);
   const [selectedSeasonId, setSelectedSeasonId] = useState('');
+  const [newSeasonTitle, setNewSeasonTitle] = useState('');
+  const [newSeasonDesc, setNewSeasonDesc] = useState('');
   const hasFetchedRef = useRef(false);
 
   const [previewData, setPreviewData] = useState(null);
@@ -107,7 +111,10 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
 
     setIsSubmitting(true);
     try {
-      const matchedSeason = seasons.find((s) => String(s.season_id) === String(selectedSeasonId));
+      const isCreateNewSeason = selectedSeasonId === CREATE_NEW_SEASON_VALUE;
+      const matchedSeason = isCreateNewSeason
+        ? null
+        : seasons.find((s) => String(s.season_id) === String(selectedSeasonId));
       const firstSection = matchedSeason?.sections?.[0];
 
       const res = await api.createPlaylistMonitor({
@@ -121,9 +128,15 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
         custom_description: customDescription.trim(),
         enabled: true,
         custom_title: customTitle.trim() || undefined,
+        create_bilibili_season: isCreateNewSeason,
         bilibili_season_id: matchedSeason ? matchedSeason.season_id : undefined,
         bilibili_section_id: firstSection ? firstSection.section_id : undefined,
-        bilibili_season_title: matchedSeason ? matchedSeason.title : undefined,
+        bilibili_season_title: isCreateNewSeason
+          ? (newSeasonTitle.trim() || undefined)
+          : (matchedSeason ? matchedSeason.title : undefined),
+        bilibili_season_desc: isCreateNewSeason
+          ? (newSeasonDesc.trim() || undefined)
+          : undefined,
         task_interval_minutes: isNaN(taskInterval) ? 15 : Math.max(0, taskInterval),
         max_import_per_check: isNaN(maxImport) ? 10 : Math.max(0, maxImport),
         import_order: importOrder === 'desc' ? 'desc' : 'asc',
@@ -136,6 +149,10 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
 
       if (res.success) {
         showToast(res.message || 'YouTube 监控添加成功，系统将自动检测拉取！', 'success');
+        if (isCreateNewSeason) {
+          api.invalidateBilibiliSeasonsCache();
+          loadSeasons(true);
+        }
         setPlaylistId('');
         setCustomTitle('');
         setCustomDescription('');
@@ -147,6 +164,8 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
         setAutoUpload(true);
         setTranslateTitle(false);
         setSelectedSeasonId('');
+        setNewSeasonTitle('');
+        setNewSeasonDesc('');
         setPreviewData(null);
         setCheckInterval(30);
         setMaxConcurrency(1);
@@ -520,21 +539,110 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
           <select
             className="input-field"
             value={selectedSeasonId}
-            onChange={(e) => setSelectedSeasonId(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              setSelectedSeasonId(val);
+              if (val !== CREATE_NEW_SEASON_VALUE) {
+                setNewSeasonTitle('');
+                setNewSeasonDesc('');
+              }
+            }}
             disabled={isSubmitting || loadingSeasons}
             style={{ width: '100%', background: 'rgba(15, 23, 42, 0.6)' }}
           >
             <option value="">不加入合集（普通独立投稿）</option>
+            <option value={CREATE_NEW_SEASON_VALUE}>✨ 创建 bilibili合集（使用 YouTube 播放列表信息）</option>
             {seasons.map((s) => (
               <option key={s.season_id} value={s.season_id}>
                 {s.title} {s.ep_num !== undefined ? `(已收录 ${s.ep_num} 话)` : ''}
               </option>
             ))}
           </select>
+
+          {selectedSeasonId === CREATE_NEW_SEASON_VALUE && (
+            <div style={{
+              marginTop: '10px',
+              padding: '12px',
+              borderRadius: '8px',
+              background: 'rgba(168, 85, 247, 0.08)',
+              border: '1px solid rgba(168, 85, 247, 0.3)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px',
+            }}>
+              <div style={{ fontSize: '0.8rem', color: '#e9d5ff', lineHeight: 1.5 }}>
+                ✨ 提交监控时，系统将直接使用该 YouTube 播放列表的<strong>标题、简介与封面图</strong>在 Bilibili 创建新合集，并自动绑定到此监控；后续投稿视频都会自动收录至该新合集中。
+              </div>
+
+              {previewData && (
+                <div style={{
+                  display: 'flex',
+                  gap: '10px',
+                  alignItems: 'center',
+                  padding: '8px 10px',
+                  borderRadius: '6px',
+                  background: 'rgba(15, 23, 42, 0.5)',
+                  border: '1px solid rgba(255, 255, 255, 0.08)',
+                }}>
+                  {previewData.thumbnail_url && (
+                    <img
+                      src={previewData.thumbnail_url}
+                      alt="season-cover"
+                      style={{ width: '64px', height: '40px', objectFit: 'cover', borderRadius: '4px', flexShrink: 0 }}
+                    />
+                  )}
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontSize: '0.78rem', fontWeight: 600, color: '#f8fafc', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      将创建合集：{newSeasonTitle.trim() || previewData.title}
+                    </div>
+                    <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      简介：{newSeasonDesc.trim() || previewData.description || '（播放列表无简介）'}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.75rem', color: 'var(--text-dim)', marginBottom: '4px' }}>
+                    自定义合集标题（可选，留空使用 YouTube 播放列表标题）
+                  </label>
+                  <input
+                    type="text"
+                    className="input-field"
+                    maxLength={50}
+                    placeholder={previewData?.title ? `默认：${previewData.title}` : '留空则自动使用 YouTube 播放列表标题'}
+                    value={newSeasonTitle}
+                    onChange={(e) => setNewSeasonTitle(e.target.value)}
+                    disabled={isSubmitting}
+                    style={{ width: '100%', fontSize: '0.82rem' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.75rem', color: 'var(--text-dim)', marginBottom: '4px' }}>
+                    自定义合集简介（可选，留空使用 YouTube 播放列表简介）
+                  </label>
+                  <input
+                    type="text"
+                    className="input-field"
+                    maxLength={256}
+                    placeholder={previewData?.description ? `默认：${previewData.description.slice(0, 40)}` : '留空则自动使用 YouTube 播放列表简介'}
+                    value={newSeasonDesc}
+                    onChange={(e) => setNewSeasonDesc(e.target.value)}
+                    disabled={isSubmitting}
+                    style={{ width: '100%', fontSize: '0.82rem' }}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
           <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: '6px', display: 'block' }}>
-            {selectedSeasonId
-              ? '✨ 绑定后，该监控自动拉取并发布的所有视频，都将归入此合集中！'
-              : '选择合集后，监控自动发布的视频将自动收录入该合集；未配置则作为独立视频发布。'}
+            {selectedSeasonId === CREATE_NEW_SEASON_VALUE
+              ? '✨ 已选择自动创建 bilibili合集：提交后将用 YouTube 播放列表信息建好新合集，后续投稿均自动加入该合集。'
+              : selectedSeasonId
+                ? '✨ 绑定后，该监控自动拉取并发布的所有视频，都将归入此合集中！'
+                : '选择已有合集或“创建 bilibili合集”后，监控自动发布的视频将自动收录入对应合集；未配置则作为独立视频发布。'}
           </span>
         </div>
 
@@ -638,7 +746,7 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
             {isSubmitting ? (
               <>
                 <div className="spinner" style={{ width: '14px', height: '14px' }} />
-                <span>正在添加监控...</span>
+                <span>{selectedSeasonId === CREATE_NEW_SEASON_VALUE ? '正在创建合集并添加监控...' : '正在添加监控...'}</span>
               </>
             ) : (
               <>

@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
+import React, { useState, useCallback } from 'react';
 import { api } from '../api';
 import { PlaylistTagInput } from './PlaylistTagInput';
+
+const CREATE_NEW_SEASON_VALUE = '__create_bilibili_season__';
 
 export function PlaylistMonitorList({
   monitors,
@@ -14,6 +16,22 @@ export function PlaylistMonitorList({
   const [togglingIds, setTogglingIds] = useState(new Set());
   const [editingMonitor, setEditingMonitor] = useState(null);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [seasons, setSeasons] = useState([]);
+  const [loadingSeasons, setLoadingSeasons] = useState(false);
+
+  const loadSeasons = useCallback(async (forceRefresh = false) => {
+    setLoadingSeasons(true);
+    try {
+      const res = await api.getBilibiliSeasons(forceRefresh);
+      if (res.success && Array.isArray(res.seasons)) {
+        setSeasons(res.seasons);
+      }
+    } catch {
+      // 忽略未登录等非阻断错误
+    } finally {
+      setLoadingSeasons(false);
+    }
+  }, []);
 
   const handleOpenEdit = (monitor) => {
     let currentTags = [];
@@ -28,9 +46,12 @@ export function PlaylistMonitorList({
       }
     }
 
+    loadSeasons(false);
     setEditingMonitor({
       id: monitor.id,
       title: monitor.title || '',
+      description: monitor.description || '',
+      thumbnail_url: monitor.thumbnail_url || '',
       check_interval_minutes: monitor.check_interval_minutes || 30,
       max_concurrency: monitor.max_concurrency || 1,
       task_interval_minutes: monitor.task_interval_minutes !== undefined ? monitor.task_interval_minutes : 15,
@@ -44,6 +65,11 @@ export function PlaylistMonitorList({
       title_pattern: monitor.title_pattern || '',
       title_template: monitor.title_template || '',
       custom_tags: currentTags,
+      selected_season_id: monitor.bilibili_season_id ? String(monitor.bilibili_season_id) : '',
+      current_season_id: monitor.bilibili_season_id || null,
+      current_season_title: monitor.bilibili_season_title || '',
+      new_season_title: '',
+      new_season_desc: '',
     });
   };
 
@@ -51,7 +77,13 @@ export function PlaylistMonitorList({
     if (!editingMonitor) return;
     setIsSavingEdit(true);
     try {
-      const res = await api.updatePlaylistMonitor(editingMonitor.id, {
+      const isCreateNewSeason = editingMonitor.selected_season_id === CREATE_NEW_SEASON_VALUE;
+      const matchedSeason = isCreateNewSeason
+        ? null
+        : seasons.find((s) => String(s.season_id) === String(editingMonitor.selected_season_id));
+      const firstSection = matchedSeason?.sections?.[0];
+
+      const payload = {
         title: editingMonitor.title,
         check_interval_minutes: parseInt(editingMonitor.check_interval_minutes, 10) || 30,
         max_concurrency: parseInt(editingMonitor.max_concurrency, 10) || 1,
@@ -66,9 +98,36 @@ export function PlaylistMonitorList({
         title_pattern: editingMonitor.title_pattern,
         title_template: editingMonitor.title_template,
         custom_tags: editingMonitor.custom_tags,
-      });
+      };
+
+      if (isCreateNewSeason) {
+        payload.create_bilibili_season = true;
+        if (editingMonitor.new_season_title?.trim()) {
+          payload.bilibili_season_title = editingMonitor.new_season_title.trim();
+        }
+        if (editingMonitor.new_season_desc?.trim()) {
+          payload.bilibili_season_desc = editingMonitor.new_season_desc.trim();
+        }
+      } else if (editingMonitor.selected_season_id) {
+        payload.bilibili_season_id = matchedSeason
+          ? matchedSeason.season_id
+          : parseInt(editingMonitor.selected_season_id, 10);
+        if (matchedSeason) {
+          payload.bilibili_section_id = firstSection ? firstSection.section_id : null;
+          payload.bilibili_season_title = matchedSeason.title;
+        }
+      } else {
+        payload.bilibili_season_id = null;
+        payload.bilibili_section_id = null;
+        payload.bilibili_season_title = null;
+      }
+
+      const res = await api.updatePlaylistMonitor(editingMonitor.id, payload);
       if (res.success) {
-        showToast('YouTube 监控配置已更新', 'success');
+        if (isCreateNewSeason) {
+          api.invalidateBilibiliSeasonsCache();
+        }
+        showToast(res.message || 'YouTube 监控配置已更新', 'success');
         setEditingMonitor(null);
         onRefresh();
       }
@@ -738,6 +797,98 @@ export function PlaylistMonitorList({
                 </span>
               </div>
 
+              {/* Bilibili 投稿合集绑定 / 直接创建 */}
+              <div style={{
+                background: 'rgba(56, 189, 248, 0.05)',
+                border: '1px solid rgba(56, 189, 248, 0.25)',
+                borderRadius: '8px',
+                padding: '12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+              }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.825rem', fontWeight: 500, color: '#38bdf8', marginBottom: 0 }}>
+                    <span>📚 绑定 Bilibili 投稿合集（可选）</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => loadSeasons(true)}
+                    disabled={loadingSeasons || isSavingEdit}
+                    style={{ padding: '2px 8px', fontSize: '0.72rem', height: '24px' }}
+                  >
+                    {loadingSeasons ? '加载中...' : '🔄 刷新合集'}
+                  </button>
+                </div>
+
+                <select
+                  className="input-field"
+                  value={editingMonitor.selected_season_id}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setEditingMonitor({
+                      ...editingMonitor,
+                      selected_season_id: val,
+                      new_season_title: val === CREATE_NEW_SEASON_VALUE ? editingMonitor.new_season_title : '',
+                      new_season_desc: val === CREATE_NEW_SEASON_VALUE ? editingMonitor.new_season_desc : '',
+                    });
+                  }}
+                  disabled={isSavingEdit || loadingSeasons}
+                  style={{ width: '100%', background: 'rgba(15, 23, 42, 0.6)' }}
+                >
+                  <option value="">不加入合集（普通独立投稿）</option>
+                  <option value={CREATE_NEW_SEASON_VALUE}>✨ 创建 bilibili合集（使用当前 YouTube 播放列表信息）</option>
+                  {Boolean(editingMonitor.current_season_id) &&
+                    !seasons.some((s) => String(s.season_id) === String(editingMonitor.current_season_id)) && (
+                      <option value={String(editingMonitor.current_season_id)}>
+                        {editingMonitor.current_season_title || `合集 #${editingMonitor.current_season_id}`} (当前已绑定)
+                      </option>
+                    )}
+                  {seasons.map((s) => (
+                    <option key={s.season_id} value={String(s.season_id)}>
+                      {s.title} {s.ep_num !== undefined ? `(已收录 ${s.ep_num} 话)` : ''}
+                    </option>
+                  ))}
+                </select>
+
+                {editingMonitor.selected_season_id === CREATE_NEW_SEASON_VALUE && (
+                  <div style={{
+                    padding: '10px',
+                    borderRadius: '6px',
+                    background: 'rgba(168, 85, 247, 0.08)',
+                    border: '1px solid rgba(168, 85, 247, 0.3)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '8px',
+                  }}>
+                    <span style={{ fontSize: '0.75rem', color: '#e9d5ff' }}>
+                      ✨ 保存后将使用该 YouTube 播放列表的标题、简介与封面在 B 站创建新合集并绑定，后续新检测导入的视频投稿后都会自动加入新合集。
+                    </span>
+                    <input
+                      type="text"
+                      className="input-field"
+                      maxLength={50}
+                      placeholder={`自定义合集标题（可选，留空默认使用：${editingMonitor.title || 'YouTube 播放列表标题'}）`}
+                      value={editingMonitor.new_season_title}
+                      onChange={(e) => setEditingMonitor({ ...editingMonitor, new_season_title: e.target.value })}
+                      disabled={isSavingEdit}
+                      style={{ width: '100%', fontSize: '0.8rem' }}
+                    />
+                    <input
+                      type="text"
+                      className="input-field"
+                      maxLength={256}
+                      placeholder="自定义合集简介（可选，留空默认使用 YouTube 播放列表简介）"
+                      value={editingMonitor.new_season_desc}
+                      onChange={(e) => setEditingMonitor({ ...editingMonitor, new_season_desc: e.target.value })}
+                      disabled={isSavingEdit}
+                      style={{ width: '100%', fontSize: '0.8rem' }}
+                    />
+                  </div>
+                )}
+              </div>
+
               <div>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.825rem', marginBottom: '6px', color: 'var(--text-dim)' }}>
                   <span>🏷️ 预设视频标签 (可选覆盖)</span>
@@ -865,7 +1016,9 @@ export function PlaylistMonitorList({
                   onClick={handleSaveEdit}
                   disabled={isSavingEdit}
                 >
-                  {isSavingEdit ? '保存中...' : '💾 保存修改'}
+                  {isSavingEdit
+                    ? (editingMonitor.selected_season_id === CREATE_NEW_SEASON_VALUE ? '正在创建合集并保存...' : '保存中...')
+                    : '💾 保存修改'}
                 </button>
               </div>
             </div>

@@ -246,6 +246,13 @@ export const api = {
   },
 
   /**
+   * 清除前端 Bilibili 合集列表缓存
+   */
+  invalidateBilibiliSeasonsCache() {
+    window._bilibiliSeasonsCache = null;
+  },
+
+  /**
    * 获取当前用户已创建的 Bilibili 合集列表（内置前端内存缓存与并发去重）
    * @param {boolean} refresh 是否强制跳过缓存刷新
    */
@@ -253,26 +260,45 @@ export const api = {
     if (!refresh && window._bilibiliSeasonsCache) {
       return window._bilibiliSeasonsCache;
     }
-    if (window._bilibiliSeasonsPromise) {
+    if (!refresh && window._bilibiliSeasonsPromise) {
       return window._bilibiliSeasonsPromise;
     }
     const query = refresh ? '?refresh=true' : '';
-    window._bilibiliSeasonsPromise = request(`/bilibili/seasons${query}`, {
+    const fetchPromise = request(`/bilibili/seasons${query}`, {
       method: 'GET',
     })
       .then((res) => {
         if (res && res.success) {
           window._bilibiliSeasonsCache = res;
         }
-        window._bilibiliSeasonsPromise = null;
+        if (window._bilibiliSeasonsPromise === fetchPromise) {
+          window._bilibiliSeasonsPromise = null;
+        }
         return res;
       })
       .catch((err) => {
-        window._bilibiliSeasonsPromise = null;
+        if (window._bilibiliSeasonsPromise === fetchPromise) {
+          window._bilibiliSeasonsPromise = null;
+        }
         throw err;
       });
 
-    return window._bilibiliSeasonsPromise;
+    window._bilibiliSeasonsPromise = fetchPromise;
+    return fetchPromise;
+  },
+
+  /**
+   * 创建新的 Bilibili 稿件合集（支持传入 YouTube 播放列表链接/ID 自动提取信息）
+   */
+  async createBilibiliSeason(payload) {
+    const res = await request('/bilibili/seasons', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (res && res.success) {
+      window._bilibiliSeasonsCache = null;
+    }
+    return res;
   },
 };
 

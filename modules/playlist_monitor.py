@@ -660,6 +660,70 @@ class PlaylistMonitorManager:
             custom_name=parsed.get('custom_name'),
         )
 
+    def _resolve_bilibili_cookie_and_proxy(self) -> Tuple[Optional[str], Optional[str]]:
+        """从当前配置解析 Bilibili Cookie 路径与下载 YouTube 封面可用的代理地址。"""
+        cfg = load_config()
+        cookie_file = None
+        try:
+            from modules.task_manager import resolve_cookie_file_path
+            cookie_file = resolve_cookie_file_path(
+                path_value=cfg.get('BILIBILI_COOKIES_PATH'),
+                default_relative_path='cookies/bili_cookies.json',
+                service_name='Bilibili',
+                logger_obj=logger,
+                allow_json_txt_fallback=False,
+            )
+        except Exception as e:
+            logger.debug(f"解析 Bilibili Cookie 路径失败，将使用默认路径: {e}")
+
+        proxy_url = None
+        try:
+            if hasattr(youtube_monitor, '_resolve_api_proxy_url'):
+                proxy_url = youtube_monitor._resolve_api_proxy_url(cfg)
+        except Exception:
+            proxy_url = None
+
+        if not proxy_url:
+            try:
+                from modules.youtube_handler import build_proxy_url
+                proxy_url = build_proxy_url(cfg)
+            except Exception:
+                proxy_url = None
+
+        return cookie_file, proxy_url
+
+    def create_bilibili_season_from_source(
+        self,
+        source_title: str,
+        source_desc: str = "",
+        source_thumbnail_url: str = "",
+        season_title_override: Optional[str] = None,
+        season_desc_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """使用 YouTube 播放列表/频道信息在 Bilibili 创建新合集并返回合集信息。"""
+        from modules.bilibili_season import create_season
+
+        effective_title = str(season_title_override or '').strip() or str(source_title or '').strip()
+        if not effective_title:
+            raise ValueError("无法创建 Bilibili 合集：缺少有效的播放列表标题")
+
+        if season_desc_override is not None and str(season_desc_override).strip():
+            effective_desc = str(season_desc_override).strip()
+        else:
+            effective_desc = str(source_desc or '').strip()
+
+        cookie_file, proxy_url = self._resolve_bilibili_cookie_and_proxy()
+        try:
+            return create_season(
+                title=effective_title,
+                desc=effective_desc,
+                cover_url=str(source_thumbnail_url or '').strip() or None,
+                cookie_file=cookie_file,
+                proxy_url=proxy_url,
+            )
+        except FileNotFoundError:
+            raise ValueError("未找到 Bilibili Cookie 文件，请先在系统设置中登录 Bilibili")
+
     def create_monitor(
         self,
         playlist_id_input: str,
@@ -673,6 +737,8 @@ class PlaylistMonitorManager:
         bilibili_season_id: Optional[int] = None,
         bilibili_section_id: Optional[int] = None,
         bilibili_season_title: Optional[str] = None,
+        create_bilibili_season: bool = False,
+        bilibili_season_desc: Optional[str] = None,
         task_interval_minutes: int = 15,
         max_import_per_check: int = 10,
         import_order: str = 'asc',
@@ -684,7 +750,8 @@ class PlaylistMonitorManager:
         name_filter_case_sensitive: bool = False,
     ) -> Dict[str, Any]:
         """
-        创建新的 YouTube 监控（支持播放列表或频道，允许同一源配置多条不同名称正则规则）
+        创建新的 YouTube 监控（支持播放列表或频道，允许同一源配置多条不同名称正则规则；
+        支持勾选使用 YouTube 播放列表信息直接创建并绑定新的 Bilibili 合集）
         """
         parsed_source = parse_youtube_source(playlist_id_input)
         if not parsed_source:
@@ -704,8 +771,21 @@ class PlaylistMonitorManager:
             except re.error as e:
                 raise ValueError(f"视频名称匹配正则表达式无效: {e}")
 
+        safe_title_pattern = str(title_pattern).strip() if title_pattern else None
+        safe_title_template = str(title_template).strip() if title_template else None
+        # 提前校验标题替换正则表达式合法性，避免后续创建合集后才因校验失败中断
+        if safe_title_pattern:
+            try:
+                re.compile(safe_title_pattern)
+            except re.error as e:
+                raise ValueError(f"标题替换正则表达式无效: {e}")
+
+        should_create_season = bool(create_bilibili_season)
+        explicit_season_title = str(bilibili_season_title).strip() if bilibili_season_title else None
+
         # 尝试拉取 YouTube 元数据并解析实际轮询的 playlist_id
         title = custom_title or (f"频道 {source_input_clean}" if source_type == 'channel' else f"播放列表 {clean_playlist_id}")
+        yt_source_title = ""
         description = ""
         channel_title = ""
         thumbnail_url = ""
@@ -713,13 +793,16 @@ class PlaylistMonitorManager:
         if source_type == 'playlist':
             try:
                 details = self.fetch_playlist_details(clean_playlist_id)
-                title = custom_title or details.get('title') or title
+                yt_source_title = details.get('title') or ''
+                title = custom_title or yt_source_title or title
                 description = details.get('description', '')
                 channel_title = details.get('channel_title', '')
                 thumbnail_url = details.get('thumbnail_url', '')
                 if details.get('channel_id'):
                     channel_id = details.get('channel_id')
             except Exception as e:
+                if should_create_season and not explicit_season_title:
+                    raise ValueError(f"获取 YouTube 播放列表信息失败，无法创建 Bilibili 合集: {str(e)}")
                 logger.warning(f"获取播放列表元信息失败，将使用默认信息创建: {str(e)}")
         else:
             try:
@@ -732,13 +815,16 @@ class PlaylistMonitorManager:
                 clean_playlist_id = details['playlist_id']
                 channel_id = details.get('channel_id') or channel_id
                 source_input_clean = details.get('source_input') or source_input_clean
-                title = custom_title or details.get('title') or title
+                yt_source_title = details.get('title') or ''
+                title = custom_title or yt_source_title or title
                 description = details.get('description', '')
                 channel_title = details.get('channel_title', '')
                 thumbnail_url = details.get('thumbnail_url', '')
             except Exception as e:
                 # 若是标准 UC... 24 位频道 ID，在离线/测试环境可优雅降级为对应 UU... uploads 列表
                 if channel_id and channel_id.startswith('UC') and len(channel_id) == 24:
+                    if should_create_season and not explicit_season_title:
+                        raise ValueError(f"获取 YouTube 频道信息失败，无法创建 Bilibili 合集: {str(e)}")
                     clean_playlist_id = 'UU' + channel_id[2:]
                     logger.warning(f"获取频道元信息失败，已降级使用上传列表 {clean_playlist_id} 创建监控: {str(e)}")
                 else:
@@ -774,18 +860,27 @@ class PlaylistMonitorManager:
         clean_custom_desc = (custom_description or '').strip()
         safe_season_id = int(bilibili_season_id) if bilibili_season_id else None
         safe_section_id = int(bilibili_section_id) if bilibili_section_id else None
-        safe_season_title = str(bilibili_season_title).strip() if bilibili_season_title else None
+        safe_season_title = explicit_season_title
         safe_task_interval = max(0, int(task_interval_minutes if task_interval_minutes is not None else 15))
         safe_max_import = max(0, int(max_import_per_check if max_import_per_check is not None else 10))
         safe_import_order = 'desc' if str(import_order or '').lower() == 'desc' else 'asc'
-        safe_title_pattern = str(title_pattern).strip() if title_pattern else None
-        safe_title_template = str(title_template).strip() if title_template else None
-        # 校验正则表达式合法性
-        if safe_title_pattern:
-            try:
-                re.compile(safe_title_pattern)
-            except re.error as e:
-                raise ValueError(f"标题替换正则表达式无效: {e}")
+
+        # 若勾选直接创建 Bilibili 合集，则在写入监控前先使用 YouTube 播放列表信息创建新合集
+        if should_create_season:
+            created_season = self.create_bilibili_season_from_source(
+                source_title=yt_source_title or title,
+                source_desc=description or clean_custom_desc,
+                source_thumbnail_url=thumbnail_url,
+                season_title_override=explicit_season_title,
+                season_desc_override=bilibili_season_desc,
+            )
+            safe_season_id = created_season['season_id']
+            safe_section_id = created_season.get('section_id')
+            safe_season_title = created_season.get('title') or explicit_season_title or yt_source_title or title
+            logger.info(
+                f"已为 YouTube 监控 ({clean_playlist_id}) 自动创建并绑定 Bilibili 合集: "
+                f"season_id={safe_season_id}, section_id={safe_section_id}, title={safe_season_title!r}"
+            )
 
         # 标准化标签
         normalized_tags = _normalize_playlist_tags(custom_tags)
@@ -942,20 +1037,27 @@ class PlaylistMonitorManager:
             fields.append('custom_description = ?')
             params.append(c_desc)
 
-        if 'bilibili_season_id' in update_data:
-            fields.append('bilibili_season_id = ?')
-            val = update_data['bilibili_season_id']
-            params.append(int(val) if val else None)
+        raw_create_season = update_data.get('create_bilibili_season', False)
+        if isinstance(raw_create_season, str):
+            should_create_season = raw_create_season.lower() in ('1', 'true', 'yes')
+        else:
+            should_create_season = bool(raw_create_season)
 
-        if 'bilibili_section_id' in update_data:
-            fields.append('bilibili_section_id = ?')
-            val = update_data['bilibili_section_id']
-            params.append(int(val) if val else None)
+        if not should_create_season:
+            if 'bilibili_season_id' in update_data:
+                fields.append('bilibili_season_id = ?')
+                val = update_data['bilibili_season_id']
+                params.append(int(val) if val else None)
 
-        if 'bilibili_season_title' in update_data:
-            fields.append('bilibili_season_title = ?')
-            val = str(update_data['bilibili_season_title'] or '').strip()
-            params.append(val if val else None)
+            if 'bilibili_section_id' in update_data:
+                fields.append('bilibili_section_id = ?')
+                val = update_data['bilibili_section_id']
+                params.append(int(val) if val else None)
+
+            if 'bilibili_season_title' in update_data:
+                fields.append('bilibili_season_title = ?')
+                val = str(update_data['bilibili_season_title'] or '').strip()
+                params.append(val if val else None)
 
         if 'task_interval_minutes' in update_data:
             fields.append('task_interval_minutes = ?')
@@ -1047,6 +1149,46 @@ class PlaylistMonitorManager:
             en = 1 if bool(update_data['enabled']) else 0
             fields.append('enabled = ?')
             params.append(en)
+
+        # 所有字段与重复校验通过后，若勾选创建新的 Bilibili 合集，再调用远端创建接口
+        if should_create_season:
+            source_title = str(monitor.get('title') or '').strip()
+            source_desc = str(monitor.get('description') or '').strip()
+            source_thumb = str(monitor.get('thumbnail_url') or '').strip()
+
+            # 尽量拉取最新 YouTube 播放列表/频道元信息，失败时回退至监控已缓存的元信息
+            try:
+                source_type = (monitor.get('source_type') or 'playlist').strip().lower()
+                if source_type == 'playlist' and monitor.get('playlist_id'):
+                    latest = self.fetch_playlist_details(monitor['playlist_id'])
+                    source_title = latest.get('title') or source_title
+                    source_desc = latest.get('description') if latest.get('description') is not None else source_desc
+                    source_thumb = latest.get('thumbnail_url') or source_thumb
+                elif monitor.get('source_input') or monitor.get('channel_id'):
+                    latest = self.resolve_source_details(monitor.get('source_input') or monitor.get('channel_id'))
+                    source_title = latest.get('title') or source_title
+                    source_desc = latest.get('description') if latest.get('description') is not None else source_desc
+                    source_thumb = latest.get('thumbnail_url') or source_thumb
+            except Exception as exc:
+                logger.warning(f"更新监控 {monitor_id} 创建合集时刷新 YouTube 元信息失败，使用本地缓存信息: {exc}")
+
+            created_season = self.create_bilibili_season_from_source(
+                source_title=source_title,
+                source_desc=source_desc or str(update_data.get('custom_description') or monitor.get('custom_description') or ''),
+                source_thumbnail_url=source_thumb,
+                season_title_override=update_data.get('bilibili_season_title'),
+                season_desc_override=update_data.get('bilibili_season_desc'),
+            )
+            fields.append('bilibili_season_id = ?')
+            params.append(created_season['season_id'])
+            fields.append('bilibili_section_id = ?')
+            params.append(created_season.get('section_id'))
+            fields.append('bilibili_season_title = ?')
+            params.append(created_season.get('title') or source_title)
+            logger.info(
+                f"已为已有 YouTube 监控 (ID: {monitor_id}) 自动创建并绑定 Bilibili 合集: "
+                f"season_id={created_season['season_id']}, title={created_season.get('title')!r}"
+            )
 
         if not fields:
             return monitor
