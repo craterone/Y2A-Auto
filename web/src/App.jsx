@@ -223,6 +223,31 @@ export function App() {
     }
   };
 
+  // 清除当前页任务
+  const handleClearCurrentPageTasks = async (taskIds) => {
+    if (!Array.isArray(taskIds) || taskIds.length === 0) return;
+    try {
+      const res = await api.deleteTasksBatch(taskIds, true);
+      if (res.success) {
+        const deletedCount = typeof res.deleted_count === 'number' ? res.deleted_count : taskIds.length;
+        showToast(res.message || `已成功清除当前页 ${deletedCount} 个任务`, 'success');
+        const currentPage = taskPageRef.current;
+        const currentSize = taskPerPageRef.current;
+        const remainingTotal = Math.max(0, totalTasks - deletedCount);
+        const nextTotalPages = Math.max(1, Math.ceil(remainingTotal / currentSize));
+        const targetPage = Math.min(currentPage, nextTotalPages);
+        if (targetPage !== currentPage) {
+          setTaskPage(targetPage);
+        }
+        await fetchTasks(targetPage, currentSize, false);
+      }
+      return res;
+    } catch (err) {
+      showToast(err.message || '清除当前页任务失败', 'error');
+      throw err;
+    }
+  };
+
   // 清空所有任务
   const handleClearAllTasks = async () => {
     try {
@@ -313,6 +338,7 @@ export function App() {
             onRefresh={() => fetchTasks(taskPage, taskPerPage, false)}
             onDelete={handleDeleteTask}
             onRestart={handleRestartTask}
+            onClearCurrentPage={handleClearCurrentPageTasks}
             onClearAll={handleClearAllTasks}
             onPageChange={handleTaskPageChange}
             onPageSizeChange={handleTaskPerPageChange}

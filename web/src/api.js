@@ -137,6 +137,21 @@ export const api = {
   },
 
   /**
+   * 批量删除指定任务
+   * @param {string[]} taskIds 任务ID列表
+   * @param {boolean} deleteFiles 是否同时清理关联文件，默认 true
+   */
+  async deleteTasksBatch(taskIds, deleteFiles = true) {
+    return request('/tasks/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({
+        task_ids: taskIds,
+        delete_files: deleteFiles,
+      }),
+    });
+  },
+
+  /**
    * 清空所有任务
    * @param {boolean} deleteFiles 是否同时清理关联文件，默认 true
    */

@@ -468,6 +468,73 @@ def api_start_task(task_id):
         return jsonify({'success': False, 'message': f'启动任务失败: {str(e)}'}), 500
 
 
+@api_bp.route('/tasks/batch-delete', methods=['POST'])
+@api_login_required
+def api_batch_delete_tasks():
+    """
+    RESTful API: 批量删除指定任务（例如清除当前页任务）
+    JSON Body:
+      - task_ids (list[str], 必填): 需要删除的任务ID列表
+      - delete_files (bool, 可选, 默认 true): 是否同时清理关联文件
+    """
+    web_app = _get_app_module()
+    try:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'success': False, 'message': '请求体必须为 JSON 对象'}), 400
+
+        raw_task_ids = data.get('task_ids')
+        if not isinstance(raw_task_ids, list):
+            return jsonify({'success': False, 'message': 'task_ids 必须为非空数组'}), 400
+
+        task_ids = []
+        seen = set()
+        for item in raw_task_ids:
+            if not isinstance(item, str):
+                continue
+            tid = item.strip()
+            if tid and tid not in seen:
+                seen.add(tid)
+                task_ids.append(tid)
+
+        if not task_ids:
+            return jsonify({'success': False, 'message': '请提供至少一个有效的任务 ID'}), 400
+
+        if 'delete_files' in data:
+            delete_files = bool(data.get('delete_files', True))
+        elif 'delete_files' in request.args:
+            delete_files = request.args.get('delete_files', 'true').lower() in ('true', 'yes', '1', 'on')
+        else:
+            delete_files = True
+
+        result = web_app.delete_tasks(task_ids, delete_files=delete_files)
+        if result.get('success'):
+            deleted_count = result.get('deleted_count', 0)
+            deleted_ids = result.get('deleted_ids', [])
+            missing_ids = result.get('missing_ids', [])
+            if deleted_count == 0:
+                message = '所选任务均不存在或已被删除'
+            elif missing_ids:
+                message = f'已成功删除 {deleted_count} 个任务（{len(missing_ids)} 个不存在或已删除）'
+            else:
+                message = f'已成功删除 {deleted_count} 个任务'
+            return jsonify({
+                'success': True,
+                'message': message,
+                'deleted_count': deleted_count,
+                'deleted_ids': deleted_ids,
+                'missing_ids': missing_ids,
+            }), 200
+
+        return jsonify({
+            'success': False,
+            'message': f"批量删除任务失败: {result.get('error', '未知错误')}",
+        }), 500
+    except Exception as e:
+        logger.error(f"API批量删除任务异常: {str(e)}", exc_info=True)
+        return jsonify({'success': False, 'message': f'批量删除任务失败: {str(e)}'}), 500
+
+
 @api_bp.route('/tasks', methods=['DELETE'])
 @api_bp.route('/tasks/clear', methods=['POST', 'DELETE'])
 @api_login_required

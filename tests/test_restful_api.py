@@ -293,6 +293,83 @@ class RestfulApiTests(unittest.TestCase):
             self.assertTrue(res_200.get_json()['success'])
             mock_delete.assert_called_once_with('task-delete-me', delete_files=True)
 
+    def test_api_batch_delete_tasks(self):
+        """测试批量删除任务 API (POST /api/tasks/batch-delete)"""
+        fake_config = {'password_protection_enabled': False}
+        fake_result = {
+            'success': True,
+            'deleted_ids': ['task-1', 'task-2'],
+            'missing_ids': ['task-3'],
+            'deleted_count': 2,
+        }
+
+        with patch.object(web_app, 'load_config', return_value=fake_config), \
+             patch.object(web_app, 'delete_tasks', return_value=fake_result) as mock_batch_delete:
+
+            with self.client.session_transaction() as sess:
+                sess['logged_in'] = True
+
+            # 1. 空列表校验失败 -> 400
+            res_empty = self.client.post('/api/tasks/batch-delete', json={'task_ids': []})
+            self.assertEqual(res_empty.status_code, 400)
+            self.assertFalse(res_empty.get_json()['success'])
+
+            # 2. 非法类型校验失败 -> 400
+            res_invalid = self.client.post('/api/tasks/batch-delete', json={'task_ids': 'task-1'})
+            self.assertEqual(res_invalid.status_code, 400)
+            self.assertFalse(res_invalid.get_json()['success'])
+
+            # 3. 正常批量删除（包含去重、空白过滤、delete_files 透传） -> 200
+            res_ok = self.client.post(
+                '/api/tasks/batch-delete',
+                json={
+                    'task_ids': ['task-1', ' task-2 ', 'task-1', '', 'task-3'],
+                    'delete_files': False,
+                },
+            )
+            self.assertEqual(res_ok.status_code, 200)
+            data = res_ok.get_json()
+            self.assertTrue(data['success'])
+            self.assertEqual(data['deleted_count'], 2)
+            self.assertEqual(data['deleted_ids'], ['task-1', 'task-2'])
+            self.assertEqual(data['missing_ids'], ['task-3'])
+            mock_batch_delete.assert_called_once_with(
+                ['task-1', 'task-2', 'task-3'],
+                delete_files=False,
+            )
+
+    def test_task_manager_delete_tasks_only_removes_target_ids(self):
+        """测试 task_manager.delete_tasks 仅删除指定 ID 任务，保留其他页任务"""
+        import os
+        import tempfile
+        import modules.task_manager as tm
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_db = os.path.join(tmpdir, 'test_tasks.db')
+            with patch.object(tm, 'DB_PATH', temp_db), \
+                 patch.object(tm, 'request_task_cancel') as mock_cancel, \
+                 patch.object(tm, 'delete_task_files') as mock_delete_files, \
+                 patch.object(tm, 'publish_task_event') as mock_publish:
+                tm.init_db()
+                t1 = tm.add_task('https://www.youtube.com/watch?v=vid1')
+                t2 = tm.add_task('https://www.youtube.com/watch?v=vid2')
+                t3 = tm.add_task('https://www.youtube.com/watch?v=vid3')
+
+                result = tm.delete_tasks([t1, t2, t1, 'missing-id'], delete_files=True)
+                self.assertTrue(result['success'])
+                self.assertEqual(result['deleted_count'], 2)
+                self.assertEqual(result['deleted_ids'], [t1, t2])
+                self.assertEqual(result['missing_ids'], ['missing-id'])
+
+                # 校验仅目标任务被删除，t3 仍保留
+                self.assertIsNone(tm.get_task(t1))
+                self.assertIsNone(tm.get_task(t2))
+                self.assertIsNotNone(tm.get_task(t3))
+
+                self.assertEqual(mock_cancel.call_count, 2)
+                self.assertEqual(mock_delete_files.call_count, 2)
+                mock_publish.assert_any_call('tasks_deleted', {'task_ids': [t1, t2]})
+
     def test_api_clear_all_tasks(self):
         """测试清空所有任务 API (DELETE /api/tasks)"""
         fake_config = {'password_protection_enabled': False}

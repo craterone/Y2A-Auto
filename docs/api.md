@@ -351,6 +351,7 @@ curl -X POST http://127.0.0.1:5000/api/bilibili/upload/async \
 | `GET` | `/api/tasks` | 分页获取任务列表（`page`、`per_page`） |
 | `GET` | `/api/tasks/<task_id>` | 获取单个任务详情 |
 | `DELETE` | `/api/tasks/<task_id>` | 删除指定任务（支持 `delete_files` 参数） |
+| `POST` | `/api/tasks/batch-delete` | 批量删除指定任务（传入 `task_ids` 与可选 `delete_files` 参数） |
 | `POST` | `/api/tasks/<task_id>/start` | 手动启动 `pending` 或 `failed` 状态的任务 |
 | `DELETE` / `POST` | `/api/tasks` / `/api/tasks/clear` | 清空所有任务 |
 | `POST` | `/api/playlist-monitors` | 创建 YouTube Playlist 监控 |

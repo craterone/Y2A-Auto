@@ -37,6 +37,7 @@ export function TaskList({
   onRefresh,
   onDelete,
   onRestart,
+  onClearCurrentPage,
   onClearAll,
   onPageChange,
   onPageSizeChange,
@@ -45,6 +46,8 @@ export function TaskList({
   const [deletingId, setDeletingId] = useState(null);
   const [restartingId, setRestartingId] = useState(null);
   const [isClearing, setIsClearing] = useState(false);
+  const [isClearingPage, setIsClearingPage] = useState(false);
+  const isBatchBusy = isClearing || isClearingPage;
 
   const renderStatusBadge = (task) => {
     const s = STATUS_MAP[task.status] || {
@@ -380,6 +383,25 @@ export function TaskList({
     }
   };
 
+  const handleClearCurrentPage = async () => {
+    const currentPageIds = tasks.map((task) => task.id).filter(Boolean);
+    if (currentPageIds.length === 0) return;
+
+    const confirmed = window.confirm(
+      `确定要清除当前页（第 ${page} 页）的 ${currentPageIds.length} 个任务吗？\n这些任务的记录以及本地下载的媒体文件将被彻底删除，此操作不可撤销！`
+    );
+    if (!confirmed) return;
+
+    if (onClearCurrentPage) {
+      setIsClearingPage(true);
+      try {
+        await onClearCurrentPage(currentPageIds);
+      } finally {
+        setIsClearingPage(false);
+      }
+    }
+  };
+
   const handleClearAll = async () => {
     const taskCount = total || tasks.length;
     const confirmed = window.confirm(
@@ -420,7 +442,7 @@ export function TaskList({
           </p>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
           {onNavigateCreateTask && (
             <button
               type="button"
@@ -434,12 +456,32 @@ export function TaskList({
             </button>
           )}
 
+          {tasks.length > 0 && onClearCurrentPage && (
+            <button
+              type="button"
+              className="btn btn-warning"
+              onClick={handleClearCurrentPage}
+              disabled={isBatchBusy || loading}
+              style={{ padding: '6px 14px', fontSize: '0.825rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+              title={`仅清除当前第 ${page} 页显示的 ${tasks.length} 个任务及关联的下载文件`}
+            >
+              {isClearingPage ? (
+                <>
+                  <span className="spinner" style={{ width: '12px', height: '12px' }} />
+                  清除本页中...
+                </>
+              ) : (
+                `🧹 清除当前页 (${tasks.length})`
+              )}
+            </button>
+          )}
+
           {(total > 0 || tasks.length > 0) && (
             <button
               type="button"
               className="btn btn-danger"
               onClick={handleClearAll}
-              disabled={isClearing || loading}
+              disabled={isBatchBusy || loading}
               style={{ padding: '6px 14px', fontSize: '0.825rem', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
               title="清除所有任务及关联的下载文件"
             >
@@ -458,7 +500,7 @@ export function TaskList({
             type="button"
             className="btn btn-secondary"
             onClick={onRefresh}
-            disabled={loading || isClearing}
+            disabled={loading || isBatchBusy}
             style={{ padding: '6px 14px', fontSize: '0.825rem' }}
           >
             {loading ? (
@@ -658,7 +700,7 @@ export function TaskList({
                           type="button"
                           className="btn btn-danger"
                           onClick={() => handleDelete(task)}
-                          disabled={deletingId === task.id}
+                          disabled={deletingId === task.id || isBatchBusy}
                           title="删除该任务及其文件"
                           style={{
                             padding: '4px 8px',
@@ -697,7 +739,7 @@ export function TaskList({
           totalPages={totalPages}
           onPageChange={onPageChange}
           onPageSizeChange={onPageSizeChange}
-          loading={loading}
+          loading={loading || isBatchBusy}
         />
       )}
     </div>

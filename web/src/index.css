@@ -219,6 +219,16 @@ button, input, select, textarea {
   border-color: rgba(255, 255, 255, 0.16);
 }
 
+.btn-warning {
+  background: var(--warning-bg);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.28);
+}
+
+.btn-warning:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.2);
+}
+
 .btn-danger {
   background: var(--danger-bg);
   color: #fca5a5;

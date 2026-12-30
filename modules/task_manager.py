@@ -2025,6 +2025,94 @@ def delete_task(task_id, delete_files=True):
     finally:
         conn.close()
 
+def delete_tasks(task_ids, delete_files=True):
+    """
+    批量删除指定任务
+
+    Args:
+        task_ids: 任务ID列表
+        delete_files: 是否同时删除任务文件
+
+    Returns:
+        dict: 包含 success, deleted_ids, missing_ids, deleted_count
+    """
+    normalized_ids = []
+    seen = set()
+    for raw_id in (task_ids or []):
+        task_id = str(raw_id or '').strip()
+        if task_id and task_id not in seen:
+            seen.add(task_id)
+            normalized_ids.append(task_id)
+
+    if not normalized_ids:
+        return {
+            'success': True,
+            'deleted_ids': [],
+            'missing_ids': [],
+            'deleted_count': 0,
+        }
+
+    conn = get_db_connection()
+    try:
+        existing_set = set()
+        chunk_size = 200
+        for i in range(0, len(normalized_ids), chunk_size):
+            chunk = normalized_ids[i:i + chunk_size]
+            placeholders = ','.join('?' for _ in chunk)
+            rows = conn.execute(
+                f'SELECT id FROM tasks WHERE id IN ({placeholders})',
+                chunk,
+            ).fetchall()
+            existing_set.update(row['id'] for row in rows)
+
+        existing_ids = [tid for tid in normalized_ids if tid in existing_set]
+        missing_ids = [tid for tid in normalized_ids if tid not in existing_set]
+
+        if not existing_ids:
+            return {
+                'success': True,
+                'deleted_ids': [],
+                'missing_ids': missing_ids,
+                'deleted_count': 0,
+            }
+
+        # 标记任务取消，尽快中断运行中的任务
+        for task_id in existing_ids:
+            request_task_cancel(task_id)
+
+        if delete_files:
+            for task_id in existing_ids:
+                delete_task_files(task_id)
+
+        for i in range(0, len(existing_ids), chunk_size):
+            chunk = existing_ids[i:i + chunk_size]
+            placeholders = ','.join('?' for _ in chunk)
+            conn.execute(
+                f'DELETE FROM tasks WHERE id IN ({placeholders})',
+                chunk,
+            )
+        conn.commit()
+        logger.info(f"批量删除任务成功，共删除 {len(existing_ids)} 个任务")
+        publish_task_event('tasks_deleted', {'task_ids': existing_ids})
+        return {
+            'success': True,
+            'deleted_ids': existing_ids,
+            'missing_ids': missing_ids,
+            'deleted_count': len(existing_ids),
+        }
+    except Exception as e:
+        logger.error(f"批量删除任务失败: {str(e)}")
+        return {
+            'success': False,
+            'deleted_ids': [],
+            'missing_ids': [],
+            'deleted_count': 0,
+            'error': str(e),
+        }
+    finally:
+        conn.close()
+
+
 def clear_all_tasks(delete_files=True):
     """
     清空所有任务
