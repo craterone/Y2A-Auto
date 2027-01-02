@@ -16,6 +16,7 @@ import threading
 from datetime import datetime
 from typing import Optional, Dict, List, Any, Tuple
 from urllib.parse import urlsplit, parse_qs, unquote
+import requests
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
@@ -35,6 +36,131 @@ _ISO8601_DURATION_RE = re.compile(
     r'^P(?:(?P<days>\d+)D)?(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?)?$',
     re.IGNORECASE,
 )
+_YOUTUBE_VIDEO_THUMB_RE = re.compile(r'/vi(?:_webp)?/([A-Za-z0-9_-]{11})/')
+_YOUTUBE_INNERTUBE_BROWSE_URL = 'https://www.youtube.com/youtubei/v1/browse?prettyPrint=false&fields=header,microformat'
+_YOUTUBE_WEB_USER_AGENT = (
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'
+)
+
+
+def _normalize_thumbnail_url(url: Any) -> str:
+    clean = str(url or '').strip()
+    if clean.startswith('//'):
+        return 'https:' + clean
+    return clean
+
+
+def _is_placeholder_thumbnail_url(url: Any) -> bool:
+    clean = _normalize_thumbnail_url(url).lower()
+    if not clean:
+        return True
+    return '/img/no_thumbnail.' in clean or clean.endswith('/no_thumbnail.jpg') or clean.endswith('/no_thumbnail.png')
+
+
+def _extract_video_id_from_thumbnail_url(url: Any) -> Optional[str]:
+    clean = _normalize_thumbnail_url(url)
+    if not clean:
+        return None
+    match = _YOUTUBE_VIDEO_THUMB_RE.search(clean)
+    return match.group(1) if match else None
+
+
+def _select_best_api_thumbnail(thumbnails: Any) -> str:
+    """从 YouTube Data API v3 的 snippet.thumbnails 字典中选择清晰度最高的有效封面。"""
+    if not isinstance(thumbnails, dict):
+        return ''
+    for key in ('maxres', 'standard', 'high', 'medium', 'default'):
+        item = thumbnails.get(key)
+        if isinstance(item, dict):
+            candidate = _normalize_thumbnail_url(item.get('url'))
+            if candidate and not _is_placeholder_thumbnail_url(candidate):
+                return candidate
+    return ''
+
+
+def _pick_highest_res_thumbnail(candidates: Any) -> Tuple[str, int]:
+    """从 [{url, width, height}, ...] 列表中选出面积最大的有效封面及像素面积。"""
+    if not isinstance(candidates, list):
+        return '', -1
+    best_url = ''
+    best_area = -1
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        url = _normalize_thumbnail_url(item.get('url'))
+        if not url or not url.startswith(('http://', 'https://')) or _is_placeholder_thumbnail_url(url):
+            continue
+        try:
+            width = int(item.get('width') or 0)
+            height = int(item.get('height') or 0)
+        except (TypeError, ValueError):
+            width, height = 0, 0
+        area = width * height
+        if area >= best_area:
+            best_area = area
+            best_url = url
+    return best_url, best_area
+
+
+def _extract_web_playlist_thumbnail_from_browse(browse_data: Any) -> str:
+    """从 YouTube InnerTube browse 响应中提取播放列表在网页端实际展示的最高清封面。"""
+    if not isinstance(browse_data, dict):
+        return ''
+
+    header = browse_data.get('header') or {}
+    page_header_vm = (
+        (header.get('pageHeaderRenderer') or {})
+        .get('content', {})
+        .get('pageHeaderViewModel', {})
+    )
+
+    # 1. 新版 YouTube 播放列表头图（支持自定义封面 / 播客封面 / 手动指定封面）
+    hero_sources = (
+        (page_header_vm.get('heroImage') or {})
+        .get('contentPreviewImageViewModel', {})
+        .get('image', {})
+        .get('sources', [])
+    )
+    hero_url, hero_area = _pick_highest_res_thumbnail(hero_sources)
+
+    # 2. 旧版播放列表头图结构兜底
+    if not hero_url:
+        legacy_thumbs = (
+            (header.get('playlistHeaderRenderer') or {})
+            .get('playlistHeaderBanner', {})
+            .get('heroPlaylistThumbnailRenderer', {})
+            .get('thumbnail', {})
+            .get('thumbnails', [])
+        )
+        hero_url, hero_area = _pick_highest_res_thumbnail(legacy_thumbs)
+
+    # 3. 通用 microformat 缩略图（部分普通列表在 microformat 中有更高分辨率）
+    micro_thumbs = (
+        (browse_data.get('microformat') or {})
+        .get('microformatDataRenderer', {})
+        .get('thumbnail', {})
+        .get('thumbnails', [])
+    )
+    micro_url, micro_area = _pick_highest_res_thumbnail(micro_thumbs)
+
+    if hero_url and micro_url:
+        return micro_url if micro_area > hero_area else hero_url
+    if hero_url:
+        return hero_url
+    if micro_url:
+        return micro_url
+
+    # 4. 背景图兜底
+    bg_sources = (
+        (page_header_vm.get('background') or {})
+        .get('cinematicContainerViewModel', {})
+        .get('backgroundImageConfig', {})
+        .get('image', {})
+        .get('sources', [])
+    )
+    bg_url, _ = _pick_highest_res_thumbnail(bg_sources)
+    return bg_url
 
 
 def parse_iso8601_duration(duration_str: Any) -> int:
@@ -531,9 +657,143 @@ class PlaylistMonitorManager:
                 return youtube_monitor.youtube
         return None
 
+    def _resolve_youtube_http_proxy(self) -> Optional[str]:
+        """解析访问 YouTube HTTP 接口可用的代理地址。"""
+        cfg = load_config()
+        proxy_url = None
+        try:
+            if hasattr(youtube_monitor, '_resolve_api_proxy_url'):
+                proxy_url = youtube_monitor._resolve_api_proxy_url(cfg)
+        except Exception:
+            proxy_url = None
+
+        if not proxy_url:
+            try:
+                from modules.youtube_handler import build_proxy_url
+                proxy_url = build_proxy_url(cfg)
+            except Exception:
+                proxy_url = None
+
+        return proxy_url
+
+    def _fetch_web_playlist_thumbnail(self, playlist_id: str, timeout: float = 8.0) -> str:
+        """
+        通过 YouTube InnerTube 轻量 browse 接口获取播放列表在网页端实际展示的封面。
+        用于弥补 YouTube Data API v3 playlists.list 不返回自定义封面/播客封面及封面滞后的问题。
+        请求失败或超时时静默返回空字符串，不影响主流程。
+        """
+        clean_pid = str(playlist_id or '').strip()
+        if not clean_pid or clean_pid.startswith('UU'):
+            return ''
+
+        proxy_url = self._resolve_youtube_http_proxy()
+        proxies = {'http': proxy_url, 'https': proxy_url} if proxy_url else None
+        headers = {
+            'User-Agent': _YOUTUBE_WEB_USER_AGENT,
+            'Accept-Language': 'en-US,en;q=0.9',
+            'Content-Type': 'application/json',
+        }
+        payload = {
+            'context': {
+                'client': {
+                    'clientName': 'WEB',
+                    'clientVersion': '2.20250101.00.00',
+                    'hl': 'en',
+                    'gl': 'US',
+                }
+            },
+            'browseId': f'VL{clean_pid}',
+        }
+
+        resp = None
+        try:
+            resp = requests.post(
+                _YOUTUBE_INNERTUBE_BROWSE_URL,
+                json=payload,
+                headers=headers,
+                proxies=proxies,
+                timeout=timeout,
+            )
+        except Exception as exc:
+            if proxies:
+                logger.debug(f"通过代理获取播放列表实际封面失败，尝试直连 ({clean_pid}): {exc}")
+                try:
+                    resp = requests.post(
+                        _YOUTUBE_INNERTUBE_BROWSE_URL,
+                        json=payload,
+                        headers=headers,
+                        timeout=timeout,
+                    )
+                except Exception as direct_exc:
+                    logger.debug(f"直连获取播放列表实际封面失败 ({clean_pid}): {direct_exc}")
+                    return ''
+            else:
+                logger.debug(f"获取播放列表实际封面失败 ({clean_pid}): {exc}")
+                return ''
+
+        if resp is None or resp.status_code != 200:
+            return ''
+
+        try:
+            data = resp.json()
+        except Exception as exc:
+            logger.debug(f"解析播放列表实际封面响应失败 ({clean_pid}): {exc}")
+            return ''
+
+        return _extract_web_playlist_thumbnail_from_browse(data)
+
+    def _fetch_video_best_thumbnail(self, client, video_id: str) -> str:
+        """通过 YouTube Data API videos().list 获取指定视频的最高清无裁切缩略图。"""
+        clean_vid = str(video_id or '').strip()
+        if not clean_vid or client is None:
+            return ''
+        try:
+            req = client.videos().list(
+                part='snippet',
+                id=clean_vid,
+                maxResults=1,
+            )
+            resp = youtube_monitor._execute_with_retry(req, f'videos.list.thumbnail ({clean_vid})')
+            items = resp.get('items', []) if isinstance(resp, dict) else []
+            if items and isinstance(items[0], dict):
+                return _select_best_api_thumbnail((items[0].get('snippet') or {}).get('thumbnails'))
+        except Exception as exc:
+            logger.debug(f"查询视频高清封面失败 ({clean_vid}): {exc}")
+        return ''
+
+    def _resolve_effective_playlist_thumbnail(
+        self,
+        client,
+        playlist_id: str,
+        api_thumb_url: str,
+    ) -> str:
+        """
+        结合 YouTube 网页端实际封面与 Data API 缩略图，选出最准确且清晰度最优的封面 URL：
+        1. 若网页端为自定义/播客封面（非 /vi/{video_id}/ 路径），直接使用网页端最高清封面；
+        2. 若网页端为视频封面且与 API 指向同一视频，保留 API 的高清无裁切版本（如 maxresdefault）；
+        3. 若网页端指向不同视频，或 API 封面缺失/为占位图，则使用网页端实际对应视频的高清封面。
+        """
+        clean_api_thumb = '' if _is_placeholder_thumbnail_url(api_thumb_url) else _normalize_thumbnail_url(api_thumb_url)
+        web_thumb = self._fetch_web_playlist_thumbnail(playlist_id)
+        if not web_thumb or _is_placeholder_thumbnail_url(web_thumb):
+            return clean_api_thumb
+
+        web_vid = _extract_video_id_from_thumbnail_url(web_thumb)
+        if not web_vid:
+            # 自定义播放列表封面 / 播客封面（如 /pl_c/.../studio_square_thumbnail.jpg?...）
+            return web_thumb
+
+        api_vid = _extract_video_id_from_thumbnail_url(clean_api_thumb)
+        if clean_api_thumb and api_vid == web_vid:
+            return clean_api_thumb
+
+        # 网页实际展示的是另一个视频的封面（或 API 返回了占位图）
+        video_hi_thumb = self._fetch_video_best_thumbnail(client, web_vid)
+        return video_hi_thumb or web_thumb
+
     def fetch_playlist_details(self, playlist_id: str) -> Dict[str, Any]:
         """
-        通过 YouTube Data API v3 查询播放列表信息
+        通过 YouTube Data API v3 查询播放列表信息，并结合网页端真实封面进行校准
         """
         client = self._get_youtube_client()
         if not client:
@@ -552,13 +812,8 @@ class PlaylistMonitorManager:
         item = items[0]
         snippet = item.get('snippet', {})
         content_details = item.get('contentDetails', {})
-        thumbnails = snippet.get('thumbnails', {})
-        thumb_url = (
-            thumbnails.get('maxres', {}).get('url') or
-            thumbnails.get('high', {}).get('url') or
-            thumbnails.get('medium', {}).get('url') or
-            thumbnails.get('default', {}).get('url') or ''
-        )
+        api_thumb_url = _select_best_api_thumbnail(snippet.get('thumbnails', {}))
+        thumb_url = self._resolve_effective_playlist_thumbnail(client, playlist_id, api_thumb_url)
 
         return {
             'source_type': 'playlist',
@@ -727,20 +982,7 @@ class PlaylistMonitorManager:
         except Exception as e:
             logger.debug(f"解析 Bilibili Cookie 路径失败，将使用默认路径: {e}")
 
-        proxy_url = None
-        try:
-            if hasattr(youtube_monitor, '_resolve_api_proxy_url'):
-                proxy_url = youtube_monitor._resolve_api_proxy_url(cfg)
-        except Exception:
-            proxy_url = None
-
-        if not proxy_url:
-            try:
-                from modules.youtube_handler import build_proxy_url
-                proxy_url = build_proxy_url(cfg)
-            except Exception:
-                proxy_url = None
-
+        proxy_url = self._resolve_youtube_http_proxy()
         return cookie_file, proxy_url
 
     def create_bilibili_season_from_source(
@@ -1216,18 +1458,21 @@ class PlaylistMonitorManager:
             source_thumb = str(monitor.get('thumbnail_url') or '').strip()
 
             # 尽量拉取最新 YouTube 播放列表/频道元信息，失败时回退至监控已缓存的元信息
+            refreshed_thumb = ''
             try:
                 source_type = (monitor.get('source_type') or 'playlist').strip().lower()
                 if source_type == 'playlist' and monitor.get('playlist_id'):
                     latest = self.fetch_playlist_details(monitor['playlist_id'])
                     source_title = latest.get('title') or source_title
                     source_desc = latest.get('description') if latest.get('description') is not None else source_desc
-                    source_thumb = latest.get('thumbnail_url') or source_thumb
+                    refreshed_thumb = str(latest.get('thumbnail_url') or '').strip()
+                    source_thumb = refreshed_thumb or source_thumb
                 elif monitor.get('source_input') or monitor.get('channel_id'):
                     latest = self.resolve_source_details(monitor.get('source_input') or monitor.get('channel_id'))
                     source_title = latest.get('title') or source_title
                     source_desc = latest.get('description') if latest.get('description') is not None else source_desc
-                    source_thumb = latest.get('thumbnail_url') or source_thumb
+                    refreshed_thumb = str(latest.get('thumbnail_url') or '').strip()
+                    source_thumb = refreshed_thumb or source_thumb
             except Exception as exc:
                 logger.warning(f"更新监控 {monitor_id} 创建合集时刷新 YouTube 元信息失败，使用本地缓存信息: {exc}")
 
@@ -1238,6 +1483,9 @@ class PlaylistMonitorManager:
                 season_title_override=update_data.get('bilibili_season_title'),
                 season_desc_override=update_data.get('bilibili_season_desc'),
             )
+            if refreshed_thumb and refreshed_thumb != str(monitor.get('thumbnail_url') or '').strip():
+                fields.append('thumbnail_url = ?')
+                params.append(refreshed_thumb)
             fields.append('bilibili_season_id = ?')
             params.append(created_season['season_id'])
             fields.append('bilibili_section_id = ?')

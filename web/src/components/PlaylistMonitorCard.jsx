@@ -252,7 +252,7 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
               <img
                 src={previewData.thumbnail_url}
                 alt="cover"
-                style={{ width: '88px', height: '52px', objectFit: 'cover', borderRadius: '6px' }}
+                style={{ width: '88px', height: '52px', objectFit: 'contain', background: 'rgba(15, 23, 42, 0.7)', borderRadius: '6px' }}
               />
             )}
             <div style={{ flex: 1, minWidth: 0 }}>
@@ -617,7 +617,7 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
                     <img
                       src={previewData.thumbnail_url}
                       alt="season-cover"
-                      style={{ width: '64px', height: '40px', objectFit: 'cover', borderRadius: '4px', flexShrink: 0 }}
+                      style={{ width: '64px', height: '40px', objectFit: 'contain', background: 'rgba(15, 23, 42, 0.7)', borderRadius: '4px', flexShrink: 0 }}
                     />
                   )}
                   <div style={{ minWidth: 0, flex: 1 }}>

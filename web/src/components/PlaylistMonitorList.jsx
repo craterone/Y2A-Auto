@@ -300,7 +300,8 @@ export function PlaylistMonitorList({
                       style={{
                         width: '90px',
                         height: '56px',
-                        objectFit: 'cover',
+                        objectFit: 'contain',
+                        background: 'rgba(15, 23, 42, 0.7)',
                         borderRadius: '6px',
                         border: '1px solid rgba(255,255,255,0.1)',
                       }}

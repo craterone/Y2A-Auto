@@ -439,6 +439,181 @@ class TestPlaylistMonitor(unittest.TestCase):
         self.assertTrue(_should_translate_title_for_task(task_1))
         self.assertFalse(_should_translate_title_for_task(task_2))
 
+    @patch('modules.playlist_monitor.requests.post')
+    @patch('modules.playlist_monitor.youtube_monitor._execute_with_retry')
+    @patch.object(playlist_monitor_manager, '_get_youtube_client')
+    def test_10_playlist_thumbnail_custom_cover_override(self, mock_get_client, mock_exec, mock_post):
+        """测试播放列表存在自定义封面（如 /pl_c/ studio_square_thumbnail）时优先使用网页端最高清封面"""
+        mock_client = MagicMock()
+        mock_get_client.return_value = mock_client
+
+        mock_exec.return_value = {
+            'items': [{
+                'snippet': {
+                    'channelId': 'UC_test_channel',
+                    'title': '6 Minute English',
+                    'description': 'BBC podcast playlist',
+                    'channelTitle': 'BBC Learning English',
+                    'thumbnails': {
+                        'high': {'url': 'https://i.ytimg.com/vi/VZcW--Wi7mY/hqdefault.jpg'},
+                        'maxres': {'url': 'https://i.ytimg.com/vi/VZcW--Wi7mY/maxresdefault.jpg'},
+                    },
+                },
+                'contentDetails': {'itemCount': 500},
+            }]
+        }
+
+        custom_720 = (
+            'https://i.ytimg.com/pl_c/PLcetZ6gSk96-FECmH9l7Vlx5VDigvgZpt/'
+            'studio_square_thumbnail.jpg?sqp=CPKB49kG-high&rs=AOn4CL_high'
+        )
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            'header': {
+                'pageHeaderRenderer': {
+                    'content': {
+                        'pageHeaderViewModel': {
+                            'heroImage': {
+                                'contentPreviewImageViewModel': {
+                                    'image': {
+                                        'sources': [
+                                            {
+                                                'url': 'https://i.ytimg.com/pl_c/PLcetZ6gSk96-FECmH9l7Vlx5VDigvgZpt/studio_square_thumbnail.jpg?sqp=small',
+                                                'width': 240,
+                                                'height': 240,
+                                            },
+                                            {
+                                                'url': custom_720,
+                                                'width': 720,
+                                                'height': 720,
+                                            },
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        mock_post.return_value = mock_resp
+
+        details = playlist_monitor_manager.fetch_playlist_details('PLcetZ6gSk96-FECmH9l7Vlx5VDigvgZpt')
+        self.assertEqual(details['thumbnail_url'], custom_720)
+        self.assertEqual(details['title'], '6 Minute English')
+
+    @patch('modules.playlist_monitor.requests.post')
+    @patch('modules.playlist_monitor.youtube_monitor._execute_with_retry')
+    @patch.object(playlist_monitor_manager, '_get_youtube_client')
+    def test_11_playlist_thumbnail_same_video_keeps_api_maxres(self, mock_get_client, mock_exec, mock_post):
+        """测试网页封面与 API 指向同一视频时，保留 Data API 的 maxres 高清缩略图"""
+        mock_get_client.return_value = MagicMock()
+        api_maxres = 'https://i.ytimg.com/vi/qjPH9njnaVU/maxresdefault.jpg'
+        mock_exec.return_value = {
+            'items': [{
+                'snippet': {
+                    'title': 'Normal Playlist',
+                    'thumbnails': {
+                        'maxres': {'url': api_maxres},
+                    },
+                },
+                'contentDetails': {'itemCount': 12},
+            }]
+        }
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            'microformat': {
+                'microformatDataRenderer': {
+                    'thumbnail': {
+                        'thumbnails': [{
+                            'url': 'https://i.ytimg.com/vi/qjPH9njnaVU/hqdefault.jpg?sqp=abc&rs=def',
+                            'width': 480,
+                            'height': 270,
+                        }]
+                    }
+                }
+            }
+        }
+        mock_post.return_value = mock_resp
+
+        details = playlist_monitor_manager.fetch_playlist_details('PLNormalSameVideo01')
+        self.assertEqual(details['thumbnail_url'], api_maxres)
+
+    @patch('modules.playlist_monitor.requests.post')
+    @patch('modules.playlist_monitor.youtube_monitor._execute_with_retry')
+    @patch.object(playlist_monitor_manager, '_get_youtube_client')
+    def test_12_playlist_thumbnail_different_video_or_placeholder_fallback(self, mock_get_client, mock_exec, mock_post):
+        """测试 API 封面滞后/为占位图时改用网页实际视频的高清封面，以及网页请求失败时优雅回退 standard 档位"""
+        mock_get_client.return_value = MagicMock()
+
+        # 1) API 返回占位图，网页指向真实视频 nWtjlB0G8tI，通过 videos.list 升级为高清图
+        mock_exec.side_effect = [
+            {
+                'items': [{
+                    'snippet': {
+                        'title': 'Updated Cover Playlist',
+                        'thumbnails': {
+                            'default': {'url': 'https://i.ytimg.com/img/no_thumbnail.jpg'},
+                        },
+                    },
+                    'contentDetails': {'itemCount': 5},
+                }]
+            },
+            {
+                'items': [{
+                    'snippet': {
+                        'thumbnails': {
+                            'maxres': {'url': 'https://i.ytimg.com/vi/nWtjlB0G8tI/maxresdefault.jpg'},
+                        }
+                    }
+                }]
+            },
+        ]
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            'header': {
+                'playlistHeaderRenderer': {
+                    'playlistHeaderBanner': {
+                        'heroPlaylistThumbnailRenderer': {
+                            'thumbnail': {
+                                'thumbnails': [{
+                                    'url': 'https://i.ytimg.com/vi/nWtjlB0G8tI/hqdefault.jpg?sqp=123',
+                                    'width': 480,
+                                    'height': 270,
+                                }]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        mock_post.return_value = mock_resp
+
+        details = playlist_monitor_manager.fetch_playlist_details('PLChangedVideoCover01')
+        self.assertEqual(details['thumbnail_url'], 'https://i.ytimg.com/vi/nWtjlB0G8tI/maxresdefault.jpg')
+
+        # 2) InnerTube 超时失败时，静默回退到 API standard 档位封面
+        mock_exec.side_effect = None
+        mock_exec.return_value = {
+            'items': [{
+                'snippet': {
+                    'title': 'Fallback Standard Playlist',
+                    'thumbnails': {
+                        'standard': {'url': 'https://i.ytimg.com/vi/abc12345678/sddefault.jpg'},
+                        'high': {'url': 'https://i.ytimg.com/vi/abc12345678/hqdefault.jpg'},
+                    },
+                },
+                'contentDetails': {'itemCount': 3},
+            }]
+        }
+        mock_post.side_effect = RuntimeError('network timeout')
+
+        fallback_details = playlist_monitor_manager.fetch_playlist_details('PLFallbackStandard01')
+        self.assertEqual(fallback_details['thumbnail_url'], 'https://i.ytimg.com/vi/abc12345678/sddefault.jpg')
+
 
 if __name__ == '__main__':
     unittest.main()
