@@ -19,9 +19,54 @@ from urllib.parse import urlsplit, parse_qs, unquote
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
-from modules.task_manager import add_task, get_db_connection, DB_PATH
+from modules.task_manager import (
+    add_task,
+    get_db_connection,
+    DB_PATH,
+    LONG_VIDEO_SKIP_MARKER,
+    MEMBERS_ONLY_SKIP_MARKER,
+)
 from modules.config_manager import load_config
 from modules.youtube_monitor import youtube_monitor
+
+DEFAULT_MAX_DURATION_MINUTES = 90
+
+_ISO8601_DURATION_RE = re.compile(
+    r'^P(?:(?P<days>\d+)D)?(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?)?$',
+    re.IGNORECASE,
+)
+
+
+def parse_iso8601_duration(duration_str: Any) -> int:
+    """解析 YouTube Data API v3 返回的 ISO 8601 时长字符串（如 PT1H30M5S、P1DT2H）为总秒数。"""
+    if not duration_str:
+        return 0
+    text = str(duration_str).strip()
+    if not text or text.upper() in ('P', 'PT'):
+        return 0
+    match = _ISO8601_DURATION_RE.match(text)
+    if not match:
+        return 0
+    days = int(match.group('days') or 0)
+    hours = int(match.group('hours') or 0)
+    minutes = int(match.group('minutes') or 0)
+    seconds = int(match.group('seconds') or 0)
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def _normalize_max_duration_minutes(value: Any, default: int = DEFAULT_MAX_DURATION_MINUTES) -> int:
+    """校验并规范化长视频跳过上限（分钟）：0 表示不限制，正整数表示上限分钟数。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    if isinstance(value, bool):
+        raise ValueError("长视频跳过上限必须为非负整数（分钟）")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("长视频跳过上限必须为非负整数（分钟）")
+    if parsed < 0:
+        raise ValueError("长视频跳过上限不能小于 0（0 表示不限制）")
+    return parsed
 
 logger = logging.getLogger('Y2A-Auto.PlaylistMonitor')
 logger.setLevel(logging.INFO)
@@ -264,6 +309,7 @@ class PlaylistMonitorManager:
                     task_interval_minutes INTEGER DEFAULT 15,
                     max_import_per_check INTEGER DEFAULT 10,
                     import_order TEXT DEFAULT 'asc',
+                    max_duration_minutes INTEGER DEFAULT 90,
                     last_task_completed_at TIMESTAMP,
                     title_pattern TEXT,
                     title_template TEXT,
@@ -354,10 +400,14 @@ class PlaylistMonitorManager:
             if 'name_filter_case_sensitive' not in existing_columns:
                 cursor.execute("ALTER TABLE playlist_monitors ADD COLUMN name_filter_case_sensitive BOOLEAN DEFAULT 0")
                 logger.info("数据库升级：playlist_monitors 添加 name_filter_case_sensitive 字段")
+            if 'max_duration_minutes' not in existing_columns:
+                cursor.execute("ALTER TABLE playlist_monitors ADD COLUMN max_duration_minutes INTEGER DEFAULT 90")
+                logger.info("数据库升级：playlist_monitors 添加 max_duration_minutes 字段")
 
             cursor.execute("UPDATE playlist_monitors SET source_type = 'playlist' WHERE source_type IS NULL OR source_type = ''")
             cursor.execute("UPDATE playlist_monitors SET source_input = playlist_id WHERE source_input IS NULL OR source_input = ''")
             cursor.execute("UPDATE playlist_monitors SET name_filter_case_sensitive = 0 WHERE name_filter_case_sensitive IS NULL")
+            cursor.execute("UPDATE playlist_monitors SET max_duration_minutes = 90 WHERE max_duration_minutes IS NULL")
             cursor.execute("UPDATE playlist_monitors SET upload_target = 'bilibili' WHERE upload_target = 'acfun' OR upload_target IS NULL")
 
             # 检测并迁移历史表中 playlist_id 的 UNIQUE 约束，以允许同一源配置多条不同正则过滤的监控
@@ -427,6 +477,7 @@ class PlaylistMonitorManager:
                     task_interval_minutes INTEGER DEFAULT 15,
                     max_import_per_check INTEGER DEFAULT 10,
                     import_order TEXT DEFAULT 'asc',
+                    max_duration_minutes INTEGER DEFAULT 90,
                     last_task_completed_at TIMESTAMP,
                     title_pattern TEXT,
                     title_template TEXT,
@@ -742,6 +793,7 @@ class PlaylistMonitorManager:
         task_interval_minutes: int = 15,
         max_import_per_check: int = 10,
         import_order: str = 'asc',
+        max_duration_minutes: Any = DEFAULT_MAX_DURATION_MINUTES,
         title_pattern: Optional[str] = None,
         title_template: Optional[str] = None,
         translate_title: bool = False,
@@ -864,6 +916,7 @@ class PlaylistMonitorManager:
         safe_task_interval = max(0, int(task_interval_minutes if task_interval_minutes is not None else 15))
         safe_max_import = max(0, int(max_import_per_check if max_import_per_check is not None else 10))
         safe_import_order = 'desc' if str(import_order or '').lower() == 'desc' else 'asc'
+        safe_max_duration = _normalize_max_duration_minutes(max_duration_minutes)
 
         # 若勾选直接创建 Bilibili 合集，则在写入监控前先使用 YouTube 播放列表信息创建新合集
         if should_create_season:
@@ -896,16 +949,16 @@ class PlaylistMonitorManager:
                     check_interval_minutes, max_concurrency, upload_target, enabled,
                     auto_upload, custom_description, bilibili_season_id, bilibili_section_id,
                     bilibili_season_title, task_interval_minutes, max_import_per_check,
-                    import_order, title_pattern, title_template,
+                    import_order, max_duration_minutes, title_pattern, title_template,
                     name_filter_pattern, name_filter_case_sensitive,
                     translate_title, custom_tags
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (clean_playlist_id, source_type, source_input_clean, channel_id,
                   title, description, channel_title, thumbnail_url,
                   interval, concurrency, target, 1 if enabled else 0,
                   is_auto_upload, clean_custom_desc, safe_season_id, safe_section_id,
                   safe_season_title, safe_task_interval, safe_max_import, safe_import_order,
-                  safe_title_pattern, safe_title_template,
+                  safe_max_duration, safe_title_pattern, safe_title_template,
                   safe_name_filter_pattern, is_name_filter_case_sensitive,
                   is_translate_title, safe_custom_tags))
             monitor_id = cursor.lastrowid
@@ -956,6 +1009,7 @@ class PlaylistMonitorManager:
             'bilibili_season_title': monitor.get('bilibili_season_title'),
             'translate_title': bool(monitor.get('translate_title', 0)),
             'custom_tags': monitor.get('custom_tags'),
+            'max_duration_minutes': _normalize_max_duration_minutes(monitor.get('max_duration_minutes')),
         }
 
     def get_monitors(self) -> List[Dict[str, Any]]:
@@ -1073,6 +1127,11 @@ class PlaylistMonitorManager:
             fields.append('import_order = ?')
             val = 'desc' if str(update_data['import_order'] or '').lower() == 'desc' else 'asc'
             params.append(val)
+
+        if 'max_duration_minutes' in update_data:
+            safe_max_dur = _normalize_max_duration_minutes(update_data['max_duration_minutes'])
+            fields.append('max_duration_minutes = ?')
+            params.append(safe_max_dur)
 
         if 'title_pattern' in update_data:
             tp = str(update_data['title_pattern'] or '').strip()
@@ -1239,6 +1298,54 @@ class PlaylistMonitorManager:
         logger.info(f"已删除 YouTube 监控: ID {monitor_id}")
         return True
 
+    def _fetch_video_durations(self, client, video_ids: List[str]) -> Dict[str, int]:
+        """批量调用 YouTube Data API videos().list 获取视频时长（秒）。
+
+        若接口不可用、调用异常或未返回合法列表，安全降级返回已获取部分，
+        未获取到时长的视频将在任务采集信息阶段兜底校验。
+        """
+        durations: Dict[str, int] = {}
+        unique_ids = []
+        seen = set()
+        for vid in video_ids or []:
+            clean_vid = str(vid or '').strip()
+            if clean_vid and clean_vid not in seen:
+                seen.add(clean_vid)
+                unique_ids.append(clean_vid)
+        if not unique_ids or client is None:
+            return durations
+
+        batch_size = 50
+        for idx in range(0, len(unique_ids), batch_size):
+            batch = unique_ids[idx:idx + batch_size]
+            try:
+                req = client.videos().list(
+                    part='contentDetails',
+                    id=','.join(batch),
+                    maxResults=len(batch),
+                )
+                resp = youtube_monitor._execute_with_retry(
+                    req,
+                    f'videos.list (batch={len(batch)})',
+                )
+                if not isinstance(resp, dict):
+                    continue
+                items = resp.get('items', [])
+                if not isinstance(items, list):
+                    continue
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    v_id = item.get('id')
+                    dur_str = (item.get('contentDetails') or {}).get('duration')
+                    if v_id and dur_str:
+                        secs = parse_iso8601_duration(dur_str)
+                        if secs > 0:
+                            durations[str(v_id)] = secs
+            except Exception as e:
+                logger.warning(f"批量获取视频时长失败（将回退至任务采集阶段兜底校验）: {e}")
+        return durations
+
     def check_playlist(self, monitor_id: int, auto_add: bool = True) -> Dict[str, Any]:
         """
         执行一次检测：利用 YouTube Data API v3 读取监控列表（播放列表或频道上传列表），
@@ -1384,9 +1491,10 @@ class PlaylistMonitorManager:
                 finally:
                     u_conn.close()
 
-            # 读取排序与单次导入上限配置
+            # 读取排序、单次导入上限与长视频跳过上限配置
             max_import = int(monitor.get('max_import_per_check') if monitor.get('max_import_per_check') is not None else 10)
             import_order = str(monitor.get('import_order') or 'asc').lower().strip()
+            max_duration_minutes = _normalize_max_duration_minutes(monitor.get('max_duration_minutes'))
 
             # 按发布时间排序：'asc' 优先从最旧发布视频导入（适合连载/第一集优先）；'desc' 从最新发布视频导入
             def _get_pub_key(item):
@@ -1397,25 +1505,73 @@ class PlaylistMonitorManager:
             else:
                 new_videos.sort(key=_get_pub_key, reverse=False)
 
-            total_new_candidates = len(new_videos)
+            # 长视频跳过前置检测：批量查询候选新视频时长，超过上限的视频直接跳过（不消耗单次导入名额）
+            long_videos_to_skip = []
+            normal_new_videos = new_videos
+            if max_duration_minutes > 0 and new_videos:
+                max_duration_seconds = max_duration_minutes * 60
+                video_durations = self._fetch_video_durations(
+                    client,
+                    [v['video_id'] for v in new_videos],
+                )
+                normal_new_videos = []
+                for v in new_videos:
+                    dur_secs = video_durations.get(v['video_id'])
+                    if dur_secs is not None and dur_secs > max_duration_seconds:
+                        v_with_dur = dict(v)
+                        v_with_dur['duration_seconds'] = dur_secs
+                        long_videos_to_skip.append(v_with_dur)
+                    else:
+                        normal_new_videos.append(v)
+
+            total_new_candidates = len(normal_new_videos)
             logger.info(
                 f"YouTube 监控 {playlist_id} 名称正则命中 {matched_total_count} 个（跳过 {filtered_out_count} 个），"
+                f"超长跳过 {len(long_videos_to_skip)} 个（上限: {max_duration_minutes} 分钟），"
                 f"发现 {total_new_candidates} 个新视频待入库 (排序: {import_order}, 单次上限: {max_import})"
             )
 
-            # 若配置了单次导入上限（> 0），则截取前 N 个导入，其余留待后续检测周期继续平滑导入
-            videos_to_import = new_videos
+            # 若配置了单次导入上限（> 0），则截取前 N 个正常视频导入，其余留待后续检测周期继续平滑导入
+            videos_to_import = normal_new_videos
             remaining_pending_import = 0
-            if max_import > 0 and len(new_videos) > max_import:
-                videos_to_import = new_videos[:max_import]
-                remaining_pending_import = len(new_videos) - max_import
+            if max_import > 0 and len(normal_new_videos) > max_import:
+                videos_to_import = normal_new_videos[:max_import]
+                remaining_pending_import = len(normal_new_videos) - max_import
                 logger.info(f"YouTube 监控 {playlist_id} 超过单次导入限制 {max_import}，本次截取前 {len(videos_to_import)} 个入库，剩余 {remaining_pending_import} 个待下次导入")
 
             task_options = self.get_task_creation_options(monitor_id) or {}
-            # 4. 入库新任务（注意：绝不持有未提交连接，各操作独立短事务完成）
+            # 4. 入库新任务与长视频跳过留痕（绝不持有未提交连接，各操作独立短事务完成）
             added_count = 0
+            skipped_long_count = 0
             history_records = []
-            if auto_add and videos_to_import:
+            if auto_add and (videos_to_import or long_videos_to_skip):
+                for v in long_videos_to_skip:
+                    video_url = f"https://www.youtube.com/watch?v={v['video_id']}"
+                    task_id = add_task(
+                        video_url,
+                        upload_target=task_options.get('upload_target', 'bilibili'),
+                        playlist_id=task_options.get('playlist_id', playlist_id),
+                        playlist_monitor_id=task_options.get('playlist_monitor_id', monitor_id),
+                        video_published_at=v['published_at'],
+                        custom_description=task_options.get('custom_description', custom_description),
+                        auto_upload=task_options.get('auto_upload', auto_upload),
+                        bilibili_season_id=task_options.get('bilibili_season_id'),
+                        bilibili_section_id=task_options.get('bilibili_section_id'),
+                        bilibili_season_title=task_options.get('bilibili_season_title'),
+                        translate_title=task_options.get('translate_title', False),
+                        custom_tags=task_options.get('custom_tags'),
+                        video_title_original=v.get('title') or '',
+                        initial_skip_marker=LONG_VIDEO_SKIP_MARKER,
+                    )
+                    if task_id:
+                        history_records.append((monitor_id, v['video_id'], v['title'], v['published_at'], task_id))
+                        skipped_long_count += 1
+                        dur_s = int(v.get('duration_seconds') or 0)
+                        logger.info(
+                            f"YouTube 监控 {playlist_id} 跳过超长视频: {v['video_id']} "
+                            f"({dur_s // 60}分{dur_s % 60}秒 > {max_duration_minutes}分钟), task_id={task_id}"
+                        )
+
                 for v in videos_to_import:
                     video_url = f"https://www.youtube.com/watch?v={v['video_id']}"
                     task_id = add_task(
@@ -1436,7 +1592,7 @@ class PlaylistMonitorManager:
                         history_records.append((monitor_id, v['video_id'], v['title'], v['published_at'], task_id))
                         added_count += 1
 
-                # 任务添加完成后，批量写入 history 表（仅记录本次实际导入的任务，未入库的保持待导入状态）
+                # 任务添加完成后，批量写入 history 表（仅记录本次实际入库或跳过留痕的任务，未入库的保持待导入状态）
                 if history_records:
                     h_conn = get_db_connection()
                     try:
@@ -1450,32 +1606,34 @@ class PlaylistMonitorManager:
                         h_conn.close()
 
             # 5. 更新检测状态与视频总数
+            long_skip_suffix = f"，跳过 {skipped_long_count} 个超长视频(>{max_duration_minutes}分钟)" if skipped_long_count > 0 else ""
             if name_filter_pattern:
                 if remaining_pending_import > 0:
                     succ_msg = (
                         f"检测完成：{source_label}共 {total_found} 个视频，名称正则命中 {matched_total_count} 个，"
-                        f"发现 {total_new_candidates} 个新视频，本次导入前 {added_count} 个任务"
+                        f"发现 {total_new_candidates} 个新视频，本次导入前 {added_count} 个任务{long_skip_suffix}"
                         f"（剩余 {remaining_pending_import} 个将在后续周期自动导入）"
                     )
                 else:
                     succ_msg = (
                         f"检测完成：{source_label}共 {total_found} 个视频，名称正则命中 {matched_total_count} 个，"
-                        f"本次新增 {added_count} 个任务"
+                        f"本次新增 {added_count} 个任务{long_skip_suffix}"
                     )
             else:
                 if remaining_pending_import > 0:
                     succ_msg = (
                         f"检测完成：{source_label}共 {total_found} 个视频，发现 {total_new_candidates} 个新视频，"
-                        f"本次导入前 {added_count} 个任务（剩余 {remaining_pending_import} 个将在后续周期自动导入）"
+                        f"本次导入前 {added_count} 个任务{long_skip_suffix}（剩余 {remaining_pending_import} 个将在后续周期自动导入）"
                     )
                 else:
-                    succ_msg = f"检测完成：{source_label}共 {total_found} 个视频，本次新增 {added_count} 个任务"
+                    succ_msg = f"检测完成：{source_label}共 {total_found} 个视频，本次新增 {added_count} 个任务{long_skip_suffix}"
             self._record_check_status(monitor_id, 'success', succ_msg, total_videos_found=total_found)
 
             return {
                 'success': True,
                 'message': succ_msg,
                 'new_tasks_count': added_count,
+                'skipped_long_count': skipped_long_count,
                 'total_found': total_found,
                 'matched_count': matched_total_count,
                 'filtered_out_count': filtered_out_count,
@@ -1616,6 +1774,7 @@ class PlaylistMonitorManager:
                     'task_interval_minutes': monitor.get('task_interval_minutes', 15),
                     'max_import_per_check': monitor.get('max_import_per_check', 10),
                     'import_order': monitor.get('import_order', 'asc'),
+                    'max_duration_minutes': _normalize_max_duration_minutes(monitor.get('max_duration_minutes')),
                     'last_task_completed_at': monitor.get('last_task_completed_at'),
                 },
                 'stats': monitor.get('task_stats', {}),
@@ -1787,7 +1946,16 @@ def get_playlist_interval_cooling_info(monitor_id: Optional[int] = None, playlis
                     SELECT MAX(updated_at) FROM tasks 
                     WHERE (playlist_monitor_id = ? OR (playlist_monitor_id IS NULL AND playlist_id = ?))
                       AND status = 'completed'
-                ''', (m_id, p_id))
+                      AND COALESCE(bilibili_upload_response, '') NOT IN (?, ?)
+                      AND COALESCE(acfun_upload_response, '') NOT IN (?, ?)
+                ''', (
+                    m_id,
+                    p_id,
+                    MEMBERS_ONLY_SKIP_MARKER,
+                    LONG_VIDEO_SKIP_MARKER,
+                    MEMBERS_ONLY_SKIP_MARKER,
+                    LONG_VIDEO_SKIP_MARKER,
+                ))
                 t_row = cursor.fetchone()
                 if t_row and t_row[0]:
                     try:

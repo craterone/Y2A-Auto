@@ -11,6 +11,7 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
   const [taskIntervalMinutes, setTaskIntervalMinutes] = useState(15);
   const [maxImportPerCheck, setMaxImportPerCheck] = useState(10);
   const [importOrder, setImportOrder] = useState('asc');
+  const [maxDurationMinutes, setMaxDurationMinutes] = useState(90);
   const [autoUpload, setAutoUpload] = useState(true);
   const [translateTitle, setTranslateTitle] = useState(false);
   const [customDescription, setCustomDescription] = useState('');
@@ -108,6 +109,11 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
 
     const taskInterval = parseInt(taskIntervalMinutes, 10);
     const maxImport = parseInt(maxImportPerCheck, 10);
+    const maxDuration = parseInt(maxDurationMinutes, 10);
+    if (isNaN(maxDuration) || maxDuration < 0) {
+      showToast('长视频跳过上限不能小于 0 分钟（0 表示不限制）', 'warning');
+      return;
+    }
 
     setIsSubmitting(true);
     try {
@@ -140,6 +146,7 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
         task_interval_minutes: isNaN(taskInterval) ? 15 : Math.max(0, taskInterval),
         max_import_per_check: isNaN(maxImport) ? 10 : Math.max(0, maxImport),
         import_order: importOrder === 'desc' ? 'desc' : 'asc',
+        max_duration_minutes: Math.max(0, maxDuration),
         name_filter_pattern: nameFilterPattern.trim() || undefined,
         name_filter_case_sensitive: nameFilterCaseSensitive,
         title_pattern: titlePattern.trim() || undefined,
@@ -172,6 +179,7 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
         setTaskIntervalMinutes(15);
         setMaxImportPerCheck(10);
         setImportOrder('asc');
+        setMaxDurationMinutes(90);
         if (onMonitorCreated) {
           onMonitorCreated(res.monitor);
         }
@@ -462,6 +470,27 @@ export function PlaylistMonitorCard({ onMonitorCreated, showToast }) {
             </select>
             <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: '4px', display: 'block' }}>
               当发现多个新视频时优先入库的顺序
+            </span>
+          </div>
+
+          {/* 长视频跳过上限 */}
+          <div className="form-group">
+            <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.85rem', fontWeight: 500, marginBottom: '6px' }}>
+              <span>⏳ 长视频跳过上限 (分钟)</span>
+              <span className="badge" style={{ background: 'rgba(234, 179, 8, 0.2)', color: '#facc15', fontSize: '0.65rem', padding: '1px 5px' }}>默认 90 分钟</span>
+            </label>
+            <input
+              type="number"
+              min="0"
+              max="10080"
+              className="input-field"
+              value={maxDurationMinutes}
+              onChange={(e) => setMaxDurationMinutes(e.target.value)}
+              disabled={isSubmitting}
+              style={{ width: '100%' }}
+            />
+            <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginTop: '4px', display: 'block' }}>
+              超过该时长的视频自动跳过（标记 long-video，默认 90 分钟，0 为不限制）
             </span>
           </div>
         </div>

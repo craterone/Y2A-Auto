@@ -587,13 +587,31 @@ def is_members_only_error(error_text: Any) -> bool:
         ))
 
 
+MEMBERS_ONLY_SKIP_MARKER = 'members-only'
+LONG_VIDEO_SKIP_MARKER = 'long-video'
+
+
 def is_members_only_task(task) -> bool:
     """判断任务是否处于 members-only 跳过状态。"""
     if not task or not isinstance(task, dict):
         return False
     ac_resp = str(task.get('acfun_upload_response') or '').strip()
     bili_resp = str(task.get('bilibili_upload_response') or '').strip()
-    return ac_resp == 'members-only' or bili_resp == 'members-only'
+    return ac_resp == MEMBERS_ONLY_SKIP_MARKER or bili_resp == MEMBERS_ONLY_SKIP_MARKER
+
+
+def is_long_video_skipped_task(task) -> bool:
+    """判断任务是否处于长视频（超过监控时长上限）跳过状态。"""
+    if not task or not isinstance(task, dict):
+        return False
+    ac_resp = str(task.get('acfun_upload_response') or '').strip()
+    bili_resp = str(task.get('bilibili_upload_response') or '').strip()
+    return ac_resp == LONG_VIDEO_SKIP_MARKER or bili_resp == LONG_VIDEO_SKIP_MARKER
+
+
+def is_skipped_task(task) -> bool:
+    """判断任务是否属于跳过类已完成任务（members-only 或长视频跳过）。"""
+    return is_members_only_task(task) or is_long_video_skipped_task(task)
 
 
 def _get_task_upload_target(task, fallback=UPLOAD_TARGET_ACFUN):
@@ -630,6 +648,8 @@ def _build_task_notification_payload(task, overrides=None) -> dict:
     if overrides:
         merged_task.update(overrides)
     is_members_only = is_members_only_task(merged_task)
+    is_long_video = is_long_video_skipped_task(merged_task)
+    is_skipped = is_members_only or is_long_video
     return {
         'task_id': str(merged_task.get('id') or '').strip(),
         'youtube_url': str(merged_task.get('youtube_url') or '').strip(),
@@ -640,9 +660,10 @@ def _build_task_notification_payload(task, overrides=None) -> dict:
         'error_message': str(merged_task.get('error_message') or '').strip(),
         'asr_warning_message': str(merged_task.get('asr_warning_message') or '').strip(),
         'subtitle_warning_message': str(merged_task.get('subtitle_warning_message') or '').strip(),
-        'acfun_uploaded': bool(merged_task.get('acfun_upload_response')) and not is_members_only,
-        'bilibili_uploaded': bool(merged_task.get('bilibili_upload_response')) and not is_members_only,
+        'acfun_uploaded': bool(merged_task.get('acfun_upload_response')) and not is_skipped,
+        'bilibili_uploaded': bool(merged_task.get('bilibili_upload_response')) and not is_skipped,
         'members_only': is_members_only,
+        'long_video_skipped': is_long_video,
     }
 
 
@@ -1490,6 +1511,11 @@ def init_db():
             logger.info("数据库升级：添加translate_title字段")
             conn.commit()
 
+        if 'ignore_duration_limit' not in columns:
+            cursor.execute("ALTER TABLE tasks ADD COLUMN ignore_duration_limit BOOLEAN DEFAULT 0")
+            logger.info("数据库升级：添加ignore_duration_limit字段")
+            conn.commit()
+
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_tasks_playlist_id ON tasks(playlist_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_tasks_playlist_monitor_id ON tasks(playlist_monitor_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_tasks_video_published_at ON tasks(video_published_at)")
@@ -1544,7 +1570,7 @@ def trigger_check_pending_tasks_debounced(delay_seconds=0.5):
         _pending_check_trigger_timer = threading.Thread(target=_runner, daemon=True)
         _pending_check_trigger_timer.start()
 
-def add_task(youtube_url, upload_target=None, playlist_id=None, playlist_monitor_id=None, video_published_at=None, custom_description=None, auto_upload=True, bilibili_season_id=None, bilibili_section_id=None, bilibili_season_title=None, translate_title=False, custom_tags=None):
+def add_task(youtube_url, upload_target=None, playlist_id=None, playlist_monitor_id=None, video_published_at=None, custom_description=None, auto_upload=True, bilibili_season_id=None, bilibili_section_id=None, bilibili_season_title=None, translate_title=False, custom_tags=None, video_title_original=None, emit_notification=True, initial_skip_marker=None):
     """
     添加新任务到数据库
     
@@ -1561,6 +1587,9 @@ def add_task(youtube_url, upload_target=None, playlist_id=None, playlist_monitor
         bilibili_season_title: 可选，B站合集标题
         translate_title: 可选，是否自动翻译标题，默认 False
         custom_tags: 可选，所属 Playlist 统一配置的预设标签（列表或JSON）
+        video_title_original: 可选，已知的 YouTube 原始标题
+        emit_notification: 可选，是否触发通知事件，默认 True
+        initial_skip_marker: 可选，直接以跳过状态入库的标记（如 'long-video' / 'members-only'）
         
     Returns:
         task_id: 新创建的任务ID
@@ -1583,6 +1612,20 @@ def add_task(youtube_url, upload_target=None, playlist_id=None, playlist_monitor
     safe_section_id = int(bilibili_section_id) if bilibili_section_id else None
     safe_season_title = str(bilibili_season_title).strip() if bilibili_season_title else None
     tt_val = 1 if translate_title else 0
+    safe_title_original = str(video_title_original).strip() if video_title_original else None
+
+    clean_skip_marker = str(initial_skip_marker or '').strip() or None
+    initial_status = TASK_STATES['COMPLETED'] if clean_skip_marker else TASK_STATES['PENDING']
+    initial_acfun_resp = None
+    initial_bilibili_resp = None
+    if clean_skip_marker:
+        if normalized_target == UPLOAD_TARGET_BOTH:
+            initial_acfun_resp = clean_skip_marker
+            initial_bilibili_resp = clean_skip_marker
+        elif normalized_target == UPLOAD_TARGET_BILIBILI:
+            initial_bilibili_resp = clean_skip_marker
+        else:
+            initial_acfun_resp = clean_skip_marker
 
     # 处理预设标签
     tags_initial = None
@@ -1600,15 +1643,20 @@ def add_task(youtube_url, upload_target=None, playlist_id=None, playlist_monitor
                     id, youtube_url, upload_target, status, playlist_id, playlist_monitor_id, 
                     video_published_at, custom_description, auto_upload, description_translated,
                     bilibili_season_id, bilibili_section_id, bilibili_season_title, translate_title,
-                    tags_generated
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                (task_id, youtube_url, normalized_target, TASK_STATES['PENDING'], playlist_id, playlist_monitor_id, 
+                    tags_generated, video_title_original, acfun_upload_response, bilibili_upload_response
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                (task_id, youtube_url, normalized_target, initial_status, playlist_id, playlist_monitor_id, 
                  video_published_at, custom_description, au_val, initial_desc_trans,
-                 safe_season_id, safe_section_id, safe_season_title, tt_val, tags_initial)
+                 safe_season_id, safe_section_id, safe_season_title, tt_val, tags_initial,
+                 safe_title_original, initial_acfun_resp, initial_bilibili_resp)
             )
             conn.commit()
             inserted = True
-            logger.info(f"新任务添加成功, ID: {task_id}, URL: {youtube_url}, 平台: {normalized_target}, Playlist: {playlist_id}")
+            logger.info(
+                f"新任务添加成功, ID: {task_id}, URL: {youtube_url}, 平台: {normalized_target}, "
+                f"Playlist: {playlist_id}, 初始状态: {initial_status}"
+                + (f", 跳过标记: {clean_skip_marker}" if clean_skip_marker else "")
+            )
             break
         except sqlite3.OperationalError as e:
             is_locked = 'locked' in str(e).lower()
@@ -1627,28 +1675,48 @@ def add_task(youtube_url, upload_target=None, playlist_id=None, playlist_monitor
     if not inserted:
         return None
 
-    # 新任务添加后，通过防抖机制触发全局任务处理器检查
-    trigger_check_pending_tasks_debounced(delay_seconds=0.5)
+    # 仅待执行任务才需要触发全局任务处理器调度，直接跳过的任务无需抢占调度
+    if not clean_skip_marker:
+        trigger_check_pending_tasks_debounced(delay_seconds=0.5)
+
     if task_id:
         publish_task_event('task_added', {
             'task_id': task_id, 
             'playlist_id': playlist_id, 
             'playlist_monitor_id': playlist_monitor_id,
-            'video_published_at': video_published_at
+            'video_published_at': video_published_at,
+            'status': initial_status,
         })
-        emit_notification_event(
-            NotificationEvent(
-                event_type=EVENT_TASK_ADDED,
-                payload={
-                    'task_id': task_id,
-                    'youtube_url': youtube_url,
-                    'upload_target': normalized_target,
-                    'playlist_id': playlist_id,
-                    'playlist_monitor_id': playlist_monitor_id,
-                    'video_published_at': video_published_at,
-                },
-            )
-        )
+        if emit_notification:
+            if clean_skip_marker:
+                emit_notification_event(
+                    NotificationEvent(
+                        event_type=EVENT_TASK_COMPLETED,
+                        payload=_build_task_notification_payload({
+                            'id': task_id,
+                            'youtube_url': youtube_url,
+                            'upload_target': normalized_target,
+                            'status': initial_status,
+                            'video_title_original': safe_title_original or '',
+                            'acfun_upload_response': initial_acfun_resp,
+                            'bilibili_upload_response': initial_bilibili_resp,
+                        }),
+                    )
+                )
+            else:
+                emit_notification_event(
+                    NotificationEvent(
+                        event_type=EVENT_TASK_ADDED,
+                        payload={
+                            'task_id': task_id,
+                            'youtube_url': youtube_url,
+                            'upload_target': normalized_target,
+                            'playlist_id': playlist_id,
+                            'playlist_monitor_id': playlist_monitor_id,
+                            'video_published_at': video_published_at,
+                        },
+                    )
+                )
 
     return task_id
 
@@ -1721,6 +1789,7 @@ def update_task(task_id, silent=False, emit_notification=True, **kwargs):
         'bilibili_section_id': 'bilibili_section_id = ?',
         'bilibili_season_title': 'bilibili_season_title = ?',
         'translate_title': 'translate_title = ?',
+        'ignore_duration_limit': 'ignore_duration_limit = ?',
     }
 
     # 过滤掉不在白名单中的列
@@ -1795,7 +1864,10 @@ def update_task(task_id, silent=False, emit_notification=True, **kwargs):
                             ),
                         )
                     )
-                    if filtered_kwargs.get('status') == TASK_STATES['COMPLETED']:
+                    if (
+                        filtered_kwargs.get('status') == TASK_STATES['COMPLETED']
+                        and not is_skipped_task(merged_task)
+                    ):
                         p_mon_id = merged_task.get('playlist_monitor_id')
                         p_id = merged_task.get('playlist_id')
                         if p_mon_id or p_id:
@@ -3481,14 +3553,41 @@ class TaskProcessor:
             metadata_path = result.get('metadata_path') if isinstance(result, dict) else None
             video_title = ""
             video_description = ""
+            video_duration_seconds = None
             if metadata_path and os.path.exists(metadata_path):
                 try:
                     with open(metadata_path, 'r', encoding='utf-8') as f:
                         metadata = json.load(f)
                         video_title = metadata.get('title', '')
                         video_description = metadata.get('description', '')
+                        raw_duration = metadata.get('duration')
+                        if isinstance(raw_duration, (int, float)) and raw_duration > 0:
+                            video_duration_seconds = float(raw_duration)
                 except Exception as e:
                     task_logger.error(f"读取视频元数据失败: {str(e)}")
+
+            # 兜底检查：若任务归属 YouTube 监控且未手动豁免时长限制，超过上限则按长视频跳过处理
+            exceeded_limit_minutes = self._get_exceeded_monitor_max_duration_minutes(
+                task_id, video_duration_seconds, task_logger
+            )
+            if exceeded_limit_minutes is not None:
+                update_task(
+                    task_id,
+                    silent=True,
+                    emit_notification=False,
+                    video_title_original=video_title,
+                    description_original=video_description,
+                    cover_path_local=result.get('cover_path', '') if isinstance(result, dict) else '',
+                    metadata_json_path_local=metadata_path,
+                )
+                self._mark_task_long_video(
+                    task_id,
+                    duration_seconds=video_duration_seconds,
+                    max_duration_minutes=exceeded_limit_minutes,
+                    task_logger=task_logger,
+                )
+                return
+
             update_task(
                 task_id,
                 status='info_fetched',
@@ -3606,16 +3705,58 @@ class TaskProcessor:
             'upload_progress': None,
         }
         if upload_target == UPLOAD_TARGET_BOTH:
-            updates['acfun_upload_response'] = 'members-only'
-            updates['bilibili_upload_response'] = 'members-only'
+            updates['acfun_upload_response'] = MEMBERS_ONLY_SKIP_MARKER
+            updates['bilibili_upload_response'] = MEMBERS_ONLY_SKIP_MARKER
         elif upload_target == UPLOAD_TARGET_BILIBILI:
-            updates['bilibili_upload_response'] = 'members-only'
+            updates['bilibili_upload_response'] = MEMBERS_ONLY_SKIP_MARKER
         else:
-            updates['acfun_upload_response'] = 'members-only'
+            updates['acfun_upload_response'] = MEMBERS_ONLY_SKIP_MARKER
 
         update_task(task_id, **updates)
         if task_logger:
             task_logger.info("检测到 members-only 会员专属视频，已直接跳过，任务状态更新为已完成，上传结果记录为 members-only")
+
+    def _get_exceeded_monitor_max_duration_minutes(self, task_id: str, duration_seconds, task_logger=None):
+        """检查任务视频时长是否超过关联 YouTube 监控的长视频跳过上限。
+
+        仅当任务关联了 playlist_monitor_id、未被用户手动重启豁免（ignore_duration_limit=0）、
+        监控配置 max_duration_minutes > 0 且视频时长严格大于 max_duration_minutes * 60 时，
+        返回对应的 max_duration_minutes；否则返回 None。
+        """
+        if not duration_seconds or duration_seconds <= 0:
+            return None
+        task = get_task(task_id)
+        if not task or not task.get('playlist_monitor_id'):
+            return None
+        if bool(task.get('ignore_duration_limit')):
+            if task_logger:
+                task_logger.info("任务已设置忽略长视频时长限制（手动重启破例执行），跳过时长拦截")
+            return None
+        try:
+            from modules.playlist_monitor import playlist_monitor_manager
+            mon = playlist_monitor_manager.get_monitor(task['playlist_monitor_id'])
+        except Exception as e:
+            if task_logger:
+                task_logger.debug(f"读取监控时长配置失败，跳过时长拦截: {e}")
+            return None
+        if not mon:
+            return None
+        raw_limit = mon.get('max_duration_minutes')
+        max_minutes = 90 if raw_limit is None else int(raw_limit)
+        if max_minutes <= 0:
+            return None
+        if duration_seconds > max_minutes * 60:
+            return max_minutes
+        return None
+
+    def _mark_task_long_video(self, task_id: str, duration_seconds=None, max_duration_minutes=None, task_logger=None) -> None:
+        """遇到超过监控时长上限的长视频时直接跳过，显示已完成，上传结果显示 long-video。"""
+        mark_task_long_video_skipped(
+            task_id,
+            duration_seconds=duration_seconds,
+            max_duration_minutes=max_duration_minutes,
+            task_logger=task_logger,
+        )
 
     def _recover_cover_path(self, task_id, cover_path, task_logger):
         """尝试恢复缺失的封面文件路径。
@@ -9283,6 +9424,47 @@ class TaskProcessor:
                 upload_progress=None
             )
 
+def mark_task_long_video_skipped(
+    task_id: str,
+    duration_seconds=None,
+    max_duration_minutes=None,
+    task_logger=None,
+    emit_notification: bool = True,
+) -> bool:
+    """将超过时长上限的视频任务直接标记为已完成，上传结果记录为 long-video（与 members-only 对齐）。"""
+    task = get_task(task_id)
+    if not task:
+        return False
+    upload_target = _get_task_upload_target(task)
+
+    updates = {
+        'status': TASK_STATES['COMPLETED'],
+        'error_message': None,
+        'upload_progress': None,
+    }
+    if upload_target == UPLOAD_TARGET_BOTH:
+        updates['acfun_upload_response'] = LONG_VIDEO_SKIP_MARKER
+        updates['bilibili_upload_response'] = LONG_VIDEO_SKIP_MARKER
+    elif upload_target == UPLOAD_TARGET_BILIBILI:
+        updates['bilibili_upload_response'] = LONG_VIDEO_SKIP_MARKER
+    else:
+        updates['acfun_upload_response'] = LONG_VIDEO_SKIP_MARKER
+
+    ok = update_task(task_id, emit_notification=emit_notification, **updates)
+    detail_parts = []
+    if duration_seconds is not None:
+        detail_parts.append(f"视频时长 {int(duration_seconds) // 60}分{int(duration_seconds) % 60}秒")
+    if max_duration_minutes is not None:
+        detail_parts.append(f"上限 {int(max_duration_minutes)} 分钟")
+    detail_text = f"（{', '.join(detail_parts)}）" if detail_parts else ""
+    msg = f"检测到超长视频{detail_text}，已直接跳过，任务状态更新为已完成，上传结果记录为 {LONG_VIDEO_SKIP_MARKER}"
+    if task_logger:
+        task_logger.info(msg)
+    else:
+        logger.info(f"任务 {task_id}: {msg}")
+    return ok
+
+
 # 任务控制函数
 def start_task(task_id, config=None, ignore_interval=False):
     """
@@ -9302,30 +9484,33 @@ def start_task(task_id, config=None, ignore_interval=False):
         logger.error(f"任务 {task_id} 不存在")
         return False
     
-    # 任务已经在处理中或已完成（允许手动重启被跳过标记为 members-only 的任务）
+    # 任务已经在处理中或已完成（允许手动重启被跳过标记为 members-only 或 long-video 的任务）
     members_only_restart = is_members_only_task(task)
+    long_video_restart = is_long_video_skipped_task(task)
+    skipped_restart = members_only_restart or long_video_restart
     allowed_states = [TASK_STATES['PENDING'], TASK_STATES['AWAITING_REVIEW'], TASK_STATES['FAILED']]
-    if task['status'] not in allowed_states and not (members_only_restart and task['status'] == TASK_STATES['COMPLETED']):
+    if task['status'] not in allowed_states and not (skipped_restart and task['status'] == TASK_STATES['COMPLETED']):
         logger.warning(f"任务 {task_id} 状态为 {task['status']}，不能启动")
         return False
 
-    if members_only_restart and _is_task_active(task_id):
+    if skipped_restart and _is_task_active(task_id):
         logger.warning(f"任务 {task_id} 已有活动线程，跳过重复启动")
         return True
 
-    # 失败任务或 members-only 任务手动重新开始时，自动忽略防风控间隔限制
-    if task['status'] == TASK_STATES['FAILED'] or members_only_restart:
+    # 失败任务或跳过类任务手动重新开始时，自动忽略防风控间隔限制
+    if task['status'] == TASK_STATES['FAILED'] or skipped_restart:
         ignore_interval = True
 
-    # 重启 members-only 任务前，重置状态并清除 members-only 标记与上传完成断点
+    # 重启跳过类任务前，重置状态并清除跳过标记与上传完成断点；长视频重启时额外标记忽略时长限制
     rollback_snapshot = None
-    if members_only_restart:
+    if skipped_restart:
         rollback_snapshot = {
             'status': task.get('status'),
             'error_message': task.get('error_message'),
             'upload_progress': task.get('upload_progress'),
             'acfun_upload_response': task.get('acfun_upload_response'),
             'bilibili_upload_response': task.get('bilibili_upload_response'),
+            'ignore_duration_limit': task.get('ignore_duration_limit', 0),
             PIPELINE_CHECKPOINT_FIELD: task.get(PIPELINE_CHECKPOINT_FIELD),
         }
         reset_updates = {
@@ -9333,17 +9518,21 @@ def start_task(task_id, config=None, ignore_interval=False):
             'error_message': None,
             'upload_progress': None,
         }
-        if str(task.get('acfun_upload_response') or '').strip() == 'members-only':
+        skip_markers = (MEMBERS_ONLY_SKIP_MARKER, LONG_VIDEO_SKIP_MARKER)
+        if str(task.get('acfun_upload_response') or '').strip() in skip_markers:
             reset_updates['acfun_upload_response'] = None
-        if str(task.get('bilibili_upload_response') or '').strip() == 'members-only':
+        if str(task.get('bilibili_upload_response') or '').strip() in skip_markers:
             reset_updates['bilibili_upload_response'] = None
+        if long_video_restart:
+            reset_updates['ignore_duration_limit'] = 1
         cp = _parse_pipeline_checkpoint(task.get(PIPELINE_CHECKPOINT_FIELD))
         cleaned_stages = [s for s in cp.get('completed', []) if s != PIPELINE_STAGE_UPLOAD_TO_ACFUN]
         if cleaned_stages != cp.get('completed', []):
             cp['completed'] = cleaned_stages
             cp['updated_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             reset_updates[PIPELINE_CHECKPOINT_FIELD] = json.dumps(cp, ensure_ascii=False)
-        logger.info(f"手动重启 members-only 任务 {task_id}，已重置状态并清除 members-only 标记")
+        skip_label = LONG_VIDEO_SKIP_MARKER if long_video_restart else MEMBERS_ONLY_SKIP_MARKER
+        logger.info(f"手动重启 {skip_label} 任务 {task_id}，已重置状态并清除跳过标记")
         update_task(task_id, **reset_updates)
     
     # 如果没有提供配置，尝试从Flask app获取
@@ -9360,11 +9549,12 @@ def start_task(task_id, config=None, ignore_interval=False):
     # 使用全局任务处理器，确保并发控制生效
     processor = get_global_task_processor(config)
     
-    # 调度任务（失败任务或 members-only 任务重启忽略风控间隔）
+    # 调度任务（失败任务或跳过类任务重启忽略风控间隔）
     job_id = processor.schedule_task(task_id, ignore_interval=ignore_interval)
 
     if job_id is None and rollback_snapshot is not None:
-        logger.warning(f"重启 members-only 任务 {task_id} 调度失败，恢复原有状态")
+        skip_label = LONG_VIDEO_SKIP_MARKER if long_video_restart else MEMBERS_ONLY_SKIP_MARKER
+        logger.warning(f"重启 {skip_label} 任务 {task_id} 调度失败，恢复原有状态")
         update_task(task_id, silent=True, emit_notification=False, **rollback_snapshot)
     
     return job_id is not None

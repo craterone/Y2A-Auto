@@ -352,12 +352,12 @@ curl -X POST http://127.0.0.1:5000/api/bilibili/upload/async \
 | `GET` | `/api/tasks/<task_id>` | 获取单个任务详情 |
 | `DELETE` | `/api/tasks/<task_id>` | 删除指定任务（支持 `delete_files` 参数） |
 | `POST` | `/api/tasks/batch-delete` | 批量删除指定任务（传入 `task_ids` 与可选 `delete_files` 参数） |
-| `POST` | `/api/tasks/<task_id>/start` | 手动启动 `pending` 或 `failed` 状态的任务 |
+| `POST` | `/api/tasks/<task_id>/start` | 手动启动 `pending`、`failed` 或跳过类（`members-only` / `long-video`，重启长视频时自动忽略时长限制）任务 |
 | `DELETE` / `POST` | `/api/tasks` / `/api/tasks/clear` | 清空所有任务 |
-| `POST` | `/api/playlist-monitors` | 创建 YouTube Playlist 监控 |
+| `POST` | `/api/playlist-monitors` | 创建 YouTube Playlist / 频道监控（支持 `max_duration_minutes` 长视频跳过上限，默认 `90` 分钟，`0` 为不限制） |
 | `GET` | `/api/playlist-monitors` | 获取播放列表监控列表 |
 | `GET` | `/api/playlist-monitors/<monitor_id>` | 获取单个监控详情 |
-| `PUT` / `PATCH` | `/api/playlist-monitors/<monitor_id>` | 修改监控配置 |
+| `PUT` / `PATCH` | `/api/playlist-monitors/<monitor_id>` | 修改监控配置（含 `max_duration_minutes`） |
 | `DELETE` | `/api/playlist-monitors/<monitor_id>` | 删除监控配置（支持 `delete_tasks` 查询参数） |
 | `POST` | `/api/playlist-monitors/<monitor_id>/check` | 立即触发一次 Playlist 检测 |
 | `GET` | `/api/playlist-monitors/<monitor_id>/tasks` | 查看指定监控下的任务列表 |

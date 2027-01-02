@@ -24,7 +24,7 @@ from modules.youtube_handler import extract_video_urls_from_playlist
 from modules.utils import get_app_subdir
 from modules.config_manager import load_config, update_config, reset_specific_config
 from modules.whisper_languages import WHISPER_LANGUAGE_LIST
-from modules.task_manager import add_task, start_task, get_task, get_tasks_paginated, get_tasks_by_status, update_task, delete_task, delete_tasks, force_upload_task, TASK_STATES, clear_all_tasks, retry_failed_tasks, is_metadata_translation_retryable, get_metadata_translation_retry_block_reason, retry_metadata_translation_task, register_task_updates_listener, unregister_task_updates_listener, resolve_cookie_file_path, is_members_only_task
+from modules.task_manager import add_task, start_task, get_task, get_tasks_paginated, get_tasks_by_status, update_task, delete_task, delete_tasks, force_upload_task, TASK_STATES, clear_all_tasks, retry_failed_tasks, is_metadata_translation_retryable, get_metadata_translation_retry_block_reason, retry_metadata_translation_task, register_task_updates_listener, unregister_task_updates_listener, resolve_cookie_file_path, is_members_only_task, is_long_video_skipped_task
 from modules.acfun_auth import AcfunQrLoginSession
 from modules.bilibili_auth import BilibiliQrLoginSession
 from queue import Empty
@@ -2277,8 +2277,10 @@ def start_task_route(task_id):
         return redirect(url_for('tasks'))
     
     is_members_only = is_members_only_task(task)
+    is_long_video = is_long_video_skipped_task(task)
+    is_skipped = is_members_only or is_long_video
     if task['status'] not in [TASK_STATES['PENDING'], TASK_STATES['FAILED']] and not (
-        is_members_only and task['status'] == TASK_STATES['COMPLETED']
+        is_skipped and task['status'] == TASK_STATES['COMPLETED']
     ):
         flash(f'当前任务状态为 {task_status_display(task["status"])}，不能启动', 'warning')
         return redirect(url_for('tasks'))
@@ -2290,7 +2292,9 @@ def start_task_route(task_id):
     success = start_task(task_id, config)
     
     if success:
-        if is_members_only:
+        if is_long_video:
+            flash('已重新启动长视频跳过任务，将忽略时长限制重新处理', 'info')
+        elif is_members_only:
             flash('已重新启动 members-only 任务，将重新检测视频可用性并处理', 'info')
         # 检查是否是自动模式
         elif config.get('AUTO_MODE_ENABLED', False):

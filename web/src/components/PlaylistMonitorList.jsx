@@ -57,6 +57,10 @@ export function PlaylistMonitorList({
       task_interval_minutes: monitor.task_interval_minutes !== undefined ? monitor.task_interval_minutes : 15,
       max_import_per_check: monitor.max_import_per_check !== undefined ? monitor.max_import_per_check : 10,
       import_order: monitor.import_order || 'asc',
+      max_duration_minutes:
+        monitor.max_duration_minutes !== undefined && monitor.max_duration_minutes !== null
+          ? monitor.max_duration_minutes
+          : 90,
       auto_upload: monitor.auto_upload !== false && monitor.auto_upload !== 0,
       translate_title: Boolean(monitor.translate_title),
       custom_description: monitor.custom_description || '',
@@ -75,6 +79,11 @@ export function PlaylistMonitorList({
 
   const handleSaveEdit = async () => {
     if (!editingMonitor) return;
+    const parsedMaxDuration = parseInt(editingMonitor.max_duration_minutes, 10);
+    if (Number.isNaN(parsedMaxDuration) || parsedMaxDuration < 0) {
+      showToast('长视频跳过上限不能小于 0 分钟（0 表示不限制）', 'warning');
+      return;
+    }
     setIsSavingEdit(true);
     try {
       const isCreateNewSeason = editingMonitor.selected_season_id === CREATE_NEW_SEASON_VALUE;
@@ -90,6 +99,7 @@ export function PlaylistMonitorList({
         task_interval_minutes: parseInt(editingMonitor.task_interval_minutes, 10) || 0,
         max_import_per_check: parseInt(editingMonitor.max_import_per_check, 10) || 0,
         import_order: editingMonitor.import_order,
+        max_duration_minutes: Math.max(0, parsedMaxDuration),
         auto_upload: editingMonitor.auto_upload,
         translate_title: editingMonitor.translate_title,
         custom_description: editingMonitor.custom_description,
@@ -534,6 +544,18 @@ export function PlaylistMonitorList({
                 </div>
 
                 <div>
+                  <span style={{ color: 'var(--text-dim)', display: 'block', fontSize: '0.72rem' }}>⏳ 长视频上限</span>
+                  <strong style={{ color: '#eab308' }}>
+                    {(() => {
+                      const limit = m.max_duration_minutes !== undefined && m.max_duration_minutes !== null
+                        ? Number(m.max_duration_minutes)
+                        : 90;
+                      return limit > 0 ? `${limit} 分钟` : '不限制';
+                    })()}
+                  </strong>
+                </div>
+
+                <div>
                   <span style={{ color: 'var(--text-dim)', display: 'block', fontSize: '0.72rem' }}>🔄 运行中 / 排队</span>
                   <span>
                     <strong style={{ color: '#38bdf8' }}>{stats.running || 0}</strong>
@@ -769,6 +791,24 @@ export function PlaylistMonitorList({
                       首集优先或最新优先
                     </span>
                   </div>
+                </div>
+
+                <div>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.825rem', marginBottom: '4px', fontWeight: 500, color: '#eab308' }}>
+                    <span>⏳ 长视频跳过上限 (分钟)</span>
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="10080"
+                    className="input-field"
+                    value={editingMonitor.max_duration_minutes}
+                    onChange={(e) => setEditingMonitor({ ...editingMonitor, max_duration_minutes: e.target.value })}
+                    style={{ width: '100%' }}
+                  />
+                  <span style={{ fontSize: '0.7rem', color: 'var(--text-dim)', marginTop: '2px', display: 'block' }}>
+                    超过该时长的视频将直接跳过并标记为 long-video（默认 90 分钟，0 为不限制）
+                  </span>
                 </div>
               </div>
 

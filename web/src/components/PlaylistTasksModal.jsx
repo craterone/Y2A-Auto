@@ -12,21 +12,34 @@ export function PlaylistTasksModal({ monitor, onClose, showToast }) {
   const [isLoading, setIsLoading] = useState(false);
   const [restartingId, setRestartingId] = useState(null);
 
-  const isMembersOnlyTask = (task) => {
-    if (!task) return false;
-    return (
-      String(task.bilibili_upload_response || '').trim() === 'members-only' ||
-      String(task.acfun_upload_response || '').trim() === 'members-only'
-    );
+  const getSkippedBadgeInfo = (task) => {
+    if (!task) return null;
+    const bili = String(task.bilibili_upload_response || '').trim();
+    const ac = String(task.acfun_upload_response || '').trim();
+    if (bili === 'members-only' || ac === 'members-only') {
+      return {
+        label: 'members-only',
+        title: '点击重启该任务（若会员专享视频已开放，将重新下载并上传）',
+        toastFallback: '已重新启动 members-only 任务',
+      };
+    }
+    if (bili === 'long-video' || ac === 'long-video') {
+      return {
+        label: 'long-video',
+        title: '超过监控时长上限已跳过；点击可忽略时长限制重新下载并上传',
+        toastFallback: '已重新启动长视频跳过任务，将忽略时长限制重新处理',
+      };
+    }
+    return null;
   };
 
-  const handleRestartMembersOnly = async (task) => {
+  const handleRestartSkippedTask = async (task, badgeInfo) => {
     if (!task || restartingId === task.id) return;
     setRestartingId(task.id);
     try {
       const res = await api.restartTask(task.id);
       if (res && res.success) {
-        showToast(res.message || '已重新启动 members-only 任务', 'success');
+        showToast(res.message || badgeInfo?.toastFallback || '任务已重新启动', 'success');
         await fetchTasks();
       }
     } catch (err) {
@@ -145,7 +158,14 @@ export function PlaylistTasksModal({ monitor, onClose, showToast }) {
               )}
             </div>
             <div style={{ fontSize: '0.8rem', color: 'var(--text-dim)', marginTop: '4px' }}>
-              最大并发: {monitor?.max_concurrency || 1} · 检测周期: {monitor?.check_interval_minutes || 30} mins · 自动翻译标题: {monitor?.translate_title ? '开启' : '关闭'}
+              最大并发: {monitor?.max_concurrency || 1} · 检测周期: {monitor?.check_interval_minutes || 30} mins · 时长上限: {
+                (() => {
+                  const limit = monitor?.max_duration_minutes !== undefined && monitor?.max_duration_minutes !== null
+                    ? Number(monitor.max_duration_minutes)
+                    : 90;
+                  return limit > 0 ? `${limit} mins` : '不限制';
+                })()
+              } · 自动翻译标题: {monitor?.translate_title ? '开启' : '关闭'}
             </div>
           </div>
 
@@ -341,40 +361,44 @@ export function PlaylistTasksModal({ monitor, onClose, showToast }) {
                     </div>
                   </div>
 
-                  {/* 原始外链与 members-only 重启 */}
+                  {/* 原始外链与跳过任务（members-only / long-video）重启 */}
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-                    {isMembersOnlyTask(task) && (
-                      <button
-                        type="button"
-                        className="badge"
-                        onClick={() => handleRestartMembersOnly(task)}
-                        disabled={restartingId === task.id}
-                        title="点击重启该任务（若会员专享视频已开放，将重新下载并上传）"
-                        style={{
-                          background: 'rgba(234, 179, 8, 0.15)',
-                          color: '#eab308',
-                          border: '1px solid rgba(234, 179, 8, 0.35)',
-                          fontSize: '0.72rem',
-                          padding: '4px 8px',
-                          cursor: restartingId === task.id ? 'default' : 'pointer',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '4px',
-                        }}
-                      >
-                        {restartingId === task.id ? (
-                          <>
-                            <span className="spinner" style={{ width: '10px', height: '10px' }} />
-                            重启中...
-                          </>
-                        ) : (
-                          <>
-                            <span>↻</span>
-                            <span>members-only</span>
-                          </>
-                        )}
-                      </button>
-                    )}
+                    {(() => {
+                      const skippedBadge = getSkippedBadgeInfo(task);
+                      if (!skippedBadge) return null;
+                      return (
+                        <button
+                          type="button"
+                          className="badge"
+                          onClick={() => handleRestartSkippedTask(task, skippedBadge)}
+                          disabled={restartingId === task.id}
+                          title={skippedBadge.title}
+                          style={{
+                            background: 'rgba(234, 179, 8, 0.15)',
+                            color: '#eab308',
+                            border: '1px solid rgba(234, 179, 8, 0.35)',
+                            fontSize: '0.72rem',
+                            padding: '4px 8px',
+                            cursor: restartingId === task.id ? 'default' : 'pointer',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                          }}
+                        >
+                          {restartingId === task.id ? (
+                            <>
+                              <span className="spinner" style={{ width: '10px', height: '10px' }} />
+                              重启中...
+                            </>
+                          ) : (
+                            <>
+                              <span>↻</span>
+                              <span>{skippedBadge.label}</span>
+                            </>
+                          )}
+                        </button>
+                      );
+                    })()}
                     <a
                       href={task.youtube_url}
                       target="_blank"

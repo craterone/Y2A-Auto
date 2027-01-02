@@ -442,11 +442,20 @@ def api_start_task(task_id):
                 or str(task.get('bilibili_upload_response') or '').strip() == 'members-only'
             )
         )
+        is_long_video = (
+            web_app.is_long_video_skipped_task(task)
+            if hasattr(web_app, 'is_long_video_skipped_task')
+            else (
+                str(task.get('acfun_upload_response') or '').strip() == 'long-video'
+                or str(task.get('bilibili_upload_response') or '').strip() == 'long-video'
+            )
+        )
+        is_skipped = is_members_only or is_long_video
         allowed = ('pending', 'failed')
-        if task['status'] not in allowed and not (is_members_only and task['status'] == 'completed'):
+        if task['status'] not in allowed and not (is_skipped and task['status'] == 'completed'):
             return jsonify({
                 'success': False,
-                'message': f'当前任务状态为 {task["status"]}，只有排队中、失败或 members-only 的任务可以手动启动'
+                'message': f'当前任务状态为 {task["status"]}，只有排队中、失败或跳过（members-only / long-video）的任务可以手动启动'
             }), 400
 
         from modules.config_manager import load_config
@@ -454,9 +463,15 @@ def api_start_task(task_id):
         success = web_app.start_task(task_id, config, ignore_interval=True)
 
         if success:
+            if is_long_video:
+                restart_msg = '已重新启动长视频跳过任务，将忽略时长限制重新处理'
+            elif is_members_only:
+                restart_msg = '已重新启动 members-only 任务'
+            else:
+                restart_msg = '任务已重新启动'
             return jsonify({
                 'success': True,
-                'message': '已重新启动 members-only 任务' if is_members_only else '任务已重新启动'
+                'message': restart_msg
             }), 200
         else:
             return jsonify({
@@ -587,6 +602,7 @@ def api_create_playlist_monitor():
         "custom_description": "统一简介",                # 可选，所有视频投稿时统一使用的简介
         "name_filter_pattern": "Part\\s+\\d+",          # 可选，视频名称正则匹配（仅处理匹配到的视频）
         "name_filter_case_sensitive": false,            # 可选，名称正则是否区分大小写，默认false（忽略大小写）
+        "max_duration_minutes": 90,                     # 可选，长视频跳过上限（分钟），默认90，0表示不限制
         "create_bilibili_season": false,                # 可选，是否直接使用 YouTube 播放列表信息创建并绑定新的 Bilibili 合集
         "bilibili_season_title": "可选覆盖合集标题",     # 可选，创建合集时自定义标题（留空则使用 YouTube 播放列表标题）
         "bilibili_season_desc": "可选覆盖合集简介",      # 可选，创建合集时自定义简介（留空则使用 YouTube 播放列表简介）
@@ -623,6 +639,7 @@ def api_create_playlist_monitor():
         task_interval_minutes = data.get('task_interval_minutes', 15)
         max_import_per_check = data.get('max_import_per_check', 10)
         import_order = data.get('import_order', 'asc')
+        max_duration_minutes = data.get('max_duration_minutes', 90)
         title_pattern = data.get('title_pattern', '')
         title_template = data.get('title_template', '')
         name_filter_pattern = data.get('name_filter_pattern', '')
@@ -655,6 +672,7 @@ def api_create_playlist_monitor():
             task_interval_minutes=task_interval_minutes,
             max_import_per_check=max_import_per_check,
             import_order=import_order,
+            max_duration_minutes=max_duration_minutes,
             title_pattern=str(title_pattern or '').strip(),
             title_template=str(title_template or '').strip(),
             translate_title=translate_title,

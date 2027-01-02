@@ -224,16 +224,28 @@ export function TaskList({
       (typeof biliRes === 'object' && biliRes && (biliRes.status === 'members-only' || biliRes.message === 'members-only')) ||
       (typeof acRes === 'object' && acRes && (acRes.status === 'members-only' || acRes.message === 'members-only'));
 
-    if (isMembersOnly) {
+    const isLongVideoSkipped =
+      task.bilibili_upload_response === 'long-video' ||
+      task.acfun_upload_response === 'long-video' ||
+      biliRes === 'long-video' ||
+      acRes === 'long-video' ||
+      (typeof biliRes === 'object' && biliRes && (biliRes.status === 'long-video' || biliRes.message === 'long-video')) ||
+      (typeof acRes === 'object' && acRes && (acRes.status === 'long-video' || acRes.message === 'long-video'));
+
+    if (isMembersOnly || isLongVideoSkipped) {
       const isRestarting = restartingId === task.id;
       const canRestart = Boolean(onRestart);
+      const badgeLabel = isLongVideoSkipped ? 'long-video' : 'members-only';
+      const badgeTitle = isLongVideoSkipped
+        ? (canRestart ? '超过监控时长上限已跳过；点击可忽略时长限制重新下载并上传' : 'long-video')
+        : (canRestart ? '点击重启该任务（若会员专享视频已开放，将重新下载并上传）' : 'members-only');
       return (
         <button
           type="button"
           className="badge"
           onClick={canRestart ? () => handleRestart(task) : undefined}
           disabled={!canRestart || isRestarting}
-          title={canRestart ? '点击重启该任务（若会员专享视频已开放，将重新下载并上传）' : 'members-only'}
+          title={badgeTitle}
           style={{
             background: 'rgba(234, 179, 8, 0.15)',
             color: '#eab308',
@@ -255,7 +267,7 @@ export function TaskList({
           ) : (
             <>
               <span>↻</span>
-              <span>members-only</span>
+              <span>{badgeLabel}</span>
             </>
           )}
         </button>
